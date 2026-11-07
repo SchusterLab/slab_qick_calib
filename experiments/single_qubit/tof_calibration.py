@@ -312,9 +312,9 @@ class ToFCalibrationExperiment(QickExperiment):
         # Create figure and plot I/Q data
         fig, ax = plt.subplots(1, 1, figsize=(8, 3))
         ax.set_title(
-            f"Time of Flight: DAC Ch. {dac_ch} to ADC Ch. {adc_ch}, f: {self.cfg.expt.frequency} MHz"
+            f"Time of Flight: DAC Ch. {dac_ch} to ADC Ch. {adc_ch}, f: {self.cfg.expt.frequency:.2f} MHz"
         )
-        ax.set_xlabel("Time ($\mu$s)")
+        ax.set_xlabel(r"Time ($\mu$s)")
         ax.set_ylabel("Transmission (ADC units)")
 
         plt.plot(data["xpts"], data["i"], label="I")
@@ -322,7 +322,7 @@ class ToFCalibrationExperiment(QickExperiment):
         plt.plot(data["xpts"], data["amps"], label="Amplitude")
         #plt.axvline(adc_trig_offset, c="k", ls="--", label=f"Old trig_offset: {adc_trig_offset:.4f}")
         if 'trig_offset' in data:
-            plt.axvline(data['trig_offset'], c="k", ls="--", label=f"New trig_offset: {data['trig_offset']:.4f}")
+            plt.axvline(data['trig_offset'], c="k", ls="--", label=f"New trigger offset: {data['trig_offset']:.4f} µs")
         plt.legend()
         plt.show()
 
@@ -340,7 +340,7 @@ class ToFCalibrationExperiment(QickExperiment):
             yfit = self.data['amps'][mask]
 
             kappa = self.cfg.device.readout.kappa[q_ind]
-            fit_label = f'Fit ($\\kappa_{{fit}}$ = {rate/2/np.pi:.2f} MHz, $\\kappa_{{fit}}/\\kappa/$ = {rate / kappa/np.pi/2:.2f})'
+            fit_label = f'Fit ($\\kappa_{{fit}}$ = {rate/2/np.pi:.2f} MHz, $\\kappa_{{fit}}/\\kappa$ = {rate / kappa/np.pi/2:.2f})'
 
             fig_ring, ax_ring = plt.subplots(1, 1, figsize=(8, 3))
             ax_ring.plot(xfit, yfit, 'o', label='Data')

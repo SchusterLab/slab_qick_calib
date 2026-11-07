@@ -260,7 +260,7 @@ class RamseyStarkExperiment(QickExperiment):
         # Create descriptive title with key experimental parameters
         title = (
             f"$T_2^*$ Ramsey Stark Q{qubit} "
-            f"Freq: {df:.1f} MHz, Amp: {self.cfg.expt.stark_gain:.3f}"
+            f"Detuning: {df:.1f} MHz, Gain: {self.cfg.expt.stark_gain:.3f}"
         )
 
         # Define fit function for display
@@ -274,7 +274,7 @@ class RamseyStarkExperiment(QickExperiment):
             },
             {
                 "index": 1, 
-                "format": "Freq. : {val:.3} $\\pm$ {err:.1g} MHz"
+                "format": "Frequency : {val:.3g} $\\pm$ {err:.1g} MHz"
             },
         ]
 
@@ -471,7 +471,7 @@ class RamseyStarkPowerExperiment(QickExperiment2DSimple):
         df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[qubit]
 
         # Display main 2D plot
-        title = f"Stark Power Ramsey Q{qubit} Freq: {df:.1f} MHz"
+        title = f"Stark Power Ramsey Q{qubit} Detuning: {df:.1f} MHz"
 
         super().display(
             plot_both=False,
@@ -492,12 +492,12 @@ class RamseyStarkPowerExperiment(QickExperiment2DSimple):
             ax[0].plot(
                 data["stark_gain_pts"],
                 _quad_fit(data["stark_gain_pts"], *data["quad_fit"]),
-                label=f"Fit: {data['quad_fit'][0]:.3g}$x^2$+{data['quad_fit'][1]:.3g}$x$+{data['quad_fit'][2]:.3g}",
+                label=f"Fit: {data['quad_fit'][0]:.3g}$x^2${data['quad_fit'][1]:+.3g}$x${data['quad_fit'][2]:+.3g}",
             )
-            ax[0].set_xlabel("Gain [DAC units]")
-            ax[0].set_ylabel("Frequency [MHz]")
+            ax[0].set_xlabel("Gain (DAC units)")
+            ax[0].set_ylabel("Frequency (MHz)")
             ax[0].legend()
-            ax[0].set_title(f"Stark Power Ramsey Q{qubit} Freq: {df:.1f} MHz")
+            ax[0].set_title(f"Stark Power Ramsey Q{qubit} Detuning: {df:.1f} MHz")
             fig.tight_layout()
             # Save quadratic fit plot
             super().save_fig(fig, "quad_fit")
@@ -701,7 +701,7 @@ class RamseyStarkFreqExperiment(QickExperiment2DSimple):
         gain = self.cfg.expt.stark_gain
 
         # Main 2D display
-        title = f"Stark Freq Ramsey Q{qubit} Gain: {gain:.3f}"
+        title = f"Stark Frequency Ramsey Q{qubit} Gain: {gain:.3f}"
 
         super().display(
             plot_both=False,

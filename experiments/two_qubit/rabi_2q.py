@@ -234,25 +234,29 @@ class Rabi_2Q(QickExperiment2Q):
             data = self.data
 
         q = self.cfg.expt.qubit[0]
+        # Unicode, not mathtext: plot_all passes this list to fig.suptitle as its repr
         if self.cfg.expt.type == "amp":
             title = "Amplitude"
             param = "sigma"
+            param_fmt = " (Pulse σ {:.3g} µs)"
             xlabel = "Gain / Max Gain"
         else:
             title = "Length"
             param = "gain"
-            xlabel = "Pulse Length ($\mu$s)"
+            param_fmt = ""  # acquire has made gain a QickParam sweep: no single gain to show
+            xlabel = r"Pulse Length ($\mu$s)"
 
         title_list = []
         for i in range(len(self.cfg.expt.qubit)):
             title_list.append(
                 title
-                + f" Rabi Q{self.cfg.expt.qubit[i]} (Pulse {param} {self.cfg.expt[param][i]})"
+                + f" Rabi Q{self.cfg.expt.qubit[i]}"
+                + param_fmt.format(self.cfg.expt[param][i])
             )
 
         fitfunc = fitter.sinfunc
         # caption_params =[]
-        caption_params = [{"index": "pi_length", "format": "$\pi$ length: {val:.3f}"}]
+        caption_params = [{"index": "pi_length", "format": r"$\pi$ length: {val:.3f}"}]
 
         if self.cfg.expt.checkEF:
             title = title + ", EF)"
@@ -381,16 +385,20 @@ class RabiChevron_2Q(QickExperiment2DSimple):
         if self.cfg.expt.type == "amp":
             title = "Amplitude"
             param = "sigma"
+            param_fmt = "σ {:.3g} µs"
             xlabel = "Gain / Max Gain"
         else:
             title = "Length"
             param = "gain"
-            xlabel = "Pulse Length ($\mu$s)"
+            param_fmt = "gain {:.3g}"
+            xlabel = r"Pulse Length ($\mu$s)"
         title_list = []
         for i in range(len(self.cfg.expt.qubit)):
             title_list[i] = (
                 title
-                + f" Rabi Q{self.cfg.expt.qubit[0]} (Pulse {param} {self.cfg.expt[param]}"
+                + f" Rabi Q{self.cfg.expt.qubit[0]} (Pulse "
+                + param_fmt.format(self.cfg.expt[param])
+                + ")"
             )
 
         xlabel = xlabel
@@ -414,7 +422,7 @@ class RabiChevron_2Q(QickExperiment2DSimple):
             amp = [data["fit_avgi"][i][0] for i in range(len(data["ypts"]))]
             ax[0].plot(data["ypts"] - qubit_freq, freq)
             ax[1].plot(data["ypts"] - qubit_freq, amp)
-            ax[1].set_xlabel("$\Delta$ Frequency (MHz)")
+            ax[1].set_xlabel(r"$\Delta$ Frequency (MHz)")
             ax[0].set_ylabel("Frequency (MHz)")
             ax[1].set_ylabel("Amplitude")
 

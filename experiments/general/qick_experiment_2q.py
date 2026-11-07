@@ -287,14 +287,14 @@ class QickExperiment2Q(Experiment):
         if plot_all:
             # Create 3-panel figure for amplitude, I, and Q
             fig, ax = plt.subplots(3, 1, figsize=DisplayManager.scale_figsize((7.5, 9.5), display))
-            fig.suptitle(title)
-            ylabels = ["Amplitude [ADC units]", "I [ADC units]", "Q [ADC units]"]
+            fig.suptitle("\n".join(title) if isinstance(title, (list, tuple)) else title)
+            ylabels = ["Amplitude (ADC units)", "I (ADC units)", "Q (ADC units)"]
             ydata_lab = ["amps", "avgi", "avgq"]
         else:
             # Create figure with one panel per qubit for I quadrature
             if ax is None:
                 fig, ax = plt.subplots(nq, 1, figsize=DisplayManager.scale_figsize((7, 7), display))
-            ylabels = ["I [ADC units]"]
+            ylabels = ["I (ADC units)"]
             ydata_lab = ["avgi"]
             # Set titles for each qubit
             for i in range(nq):

@@ -65,12 +65,12 @@ def get_parameter_config(t2_type=None):
         "t1": {
             "key": "t1",
             "r2_scan": "t1_r2",
-            "label": "$T_1$ ($\mu$s)"
+            "label": r"$T_1$ ($\mu$s)"
         },
         "t2r": {
             "key": "t2r",
             "r2_scan": "t2r_r2",
-            "label": "$T_{2,R}$ ($\mu$s)"
+            "label": r"$T_{2,R}$ ($\mu$s)"
         },
         "t2": {
             "key": "t2",
@@ -80,42 +80,42 @@ def get_parameter_config(t2_type=None):
         "f_ge": {
             "key": "f_ge",
             "r2_scan": "t2_r2",
-            "label": "$f-\overline{f}$ (kHz), Qubit "
+            "label": r"$f-\overline{f}$ (kHz), Qubit "
         },
         "fidelity": {
             "key": "fidelity",
             "r2_scan": None,
-            "label": "Log(1 -Readout Fidelity)"
+            "label": "log$_{10}$(1 - Readout Fidelity)"
         },
         "kappa": {
             "key": "kappa",
             "r2_scan": "rspec_r2",
-            "label": "Resonator $\kappa$ (MHz)"
+            "label": r"Resonator $\kappa$ (MHz)"
         },
         "frequency": {
             "key": "frequency",
             "r2_scan": "rspec_r2",
-            "label": "$f-\overline{f}$ (kHz), Resonator "
+            "label": r"$f-\overline{f}$ (kHz), Resonator "
         },
         "pi_length": {
             "key": "pi_length",
             "r2_scan": "amp_rabi_r2",
-            "label": "$\pi_{gain}/\overline{\pi_{gain}}$"
+            "label": r"$\pi_{gain}/\overline{\pi_{gain}}$"
         },
         "tphi": {
             "key": "tphi",
             "r2_scan": "t2_r2",
-            "label": "$T_{\phi}$ ($\mu$s)"
+            "label": r"$T_{\phi}$ ($\mu$s)"
         },
         "tsphi": {
             "key": "tsphi",
             "r2_scan": "t2_r2",
-            "label": "$T_{\phi,R}$ ($\mu$s)"
+            "label": r"$T_{\phi,R}$ ($\mu$s)"
         },
         "t2_r2": {
             "key": "t2_r2",
             "r2_scan": None,
-            "label": "$T_2 \, R^2$"
+            "label": r"$T_2 \, R^2$"
         },
         "t2et1": {
             "key": "t2et1",
@@ -155,12 +155,12 @@ def get_parameter_config(t2_type=None):
         "Gamma1": {
             "key": "Gamma1",
             "r2_scan": "t1_r2",
-            "label": "$\Gamma_1$ (ms$^{-1}$)"
+            "label": r"$\Gamma_1$ (ms$^{-1}$)"
         },
         "Gamma2r": {
             "key": "Gamma2r",
             "r2_scan": "t2r_r2",
-            "label": "$\Gamma_{2,R}$ (ms$^{-1}$)"
+            "label": r"$\Gamma_{2,R}$ (ms$^{-1}$)"
         },
         "Gamma2": {
             "key": "Gamma2",
@@ -175,12 +175,12 @@ def get_parameter_config(t2_type=None):
         "Gammaphi": {
             "key": "Gammaphi",
             "r2_scan": "t2_r2",
-            "label": "$\Gamma_{\phi}$ (ms$^{-1}$)"
+            "label": r"$\Gamma_{\phi}$ (ms$^{-1}$)"
         },
         "Gammasphi": {
             "key": "Gammasphi",
             "r2_scan": "t2_r2",
-            "label": "$\Gamma_{\phi,R}$ (ms$^{-1}$)"
+            "label": r"$\Gamma_{\phi,R}$ (ms$^{-1}$)"
         },
     }
 
@@ -810,7 +810,7 @@ def plot_vs_temperature(tt, qubit_list=None, param_keys=None, use_mean=False, sa
                 axes[i].plot(x[valid], y[valid], ".", markersize=3)
 
             axes[i].set_ylabel(config["label"])
-            axes[i].set_xlabel("MXC Temp (mK)")
+            axes[i].set_xlabel("MXC Temperature (K)")
 
         for i in range(len(valid_keys), len(axes)):
             axes[i].set_visible(False)

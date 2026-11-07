@@ -363,7 +363,7 @@ class SingleShotOptExperiment(QickExperiment):
         npts = []
         inds = []
         sweep_var = []
-        labs = ["Freq. (MHz)", "Gain", "Readout Length ($\mu$s)"]
+        labs = ["Frequency (MHz)", "Gain", r"Readout length ($\mu$s)"]
         if len(fpts) > 1:
             ndims += 1
             sweep_var.append("fpts")
@@ -524,7 +524,7 @@ class SingleShotOptExperiment(QickExperiment):
             var1 = gainpts
             var1_label = "Gain"
             var2 = lenpts
-            var2_label = "Len ($\mu$s)"
+            var2_label = r"Readout length ($\mu$s)"
 
             if ndims == 3:
                 # 3D scan: create separate plot for each var2 value
@@ -553,7 +553,7 @@ class SingleShotOptExperiment(QickExperiment):
                 plt.title(title)
                 npts = len(var1) * len(var2)
                 bb = sns.color_palette("coolwarm", npts)
-                leg_title = "Gain, Len ($\mu$s)"
+                leg_title = r"Gain, readout length ($\mu$s)"
 
                 for v1_ind, v1 in enumerate(var1):
                     for v2_ind, v2 in enumerate(var2):
@@ -575,9 +575,9 @@ class SingleShotOptExperiment(QickExperiment):
             xval = gainpts
             xlabel = "Gain/Max Gain"
             var1 = fpts
-            var1_label = "Freq (MHz)"
+            var1_label = "Frequency (MHz)"
             var2 = lenpts
-            var2_label = "Len ($\mu$s)"
+            var2_label = r"Readout length ($\mu$s)"
 
             if ndims == 3:
                 # 3D scan: create separate plot for each var2 value
@@ -606,7 +606,7 @@ class SingleShotOptExperiment(QickExperiment):
                 plt.title(title)
                 npts = len(var1) * len(var2)
                 bb = sns.color_palette("coolwarm", npts)
-                leg_title = "Freq (MHz), Len ($\mu$s)"
+                leg_title = r"Frequency (MHz), readout length ($\mu$s)"
 
                 for v1_ind, v1 in enumerate(var1):
                     for v2_ind, v2 in enumerate(var2):
@@ -626,9 +626,9 @@ class SingleShotOptExperiment(QickExperiment):
 
         else:
             xval = lenpts
-            xlabel = "Readout length ($\mu$s)"
+            xlabel = r"Readout length ($\mu$s)"
             var1 = fpts
-            var1_label = "Freq (MHz)"
+            var1_label = "Frequency (MHz)"
             var2 = gainpts
             var2_label = "Gain"
 
@@ -659,7 +659,7 @@ class SingleShotOptExperiment(QickExperiment):
                 plt.title(title)
                 npts = len(var1) * len(var2)
                 bb = sns.color_palette("coolwarm", npts)
-                leg_title = "Freq (MHz), Gain"
+                leg_title = "Gain, frequency (MHz)"
 
                 for v1_ind, v1 in enumerate(var1):
                     for v2_ind, v2 in enumerate(var2):
@@ -707,7 +707,7 @@ class SingleShotOptExperiment(QickExperiment):
                 ax[1].loglog(self.data["lenpts"], s, "o-", label=f"{gain:.2f}")
             ax[1].legend()
             ax[1].set_xlabel("Readout Length")
-            ax[1].set_ylabel("$\sigma$")
+            ax[1].set_ylabel(r"$\sigma$")
             fig.tight_layout()
 
         self.save_config()

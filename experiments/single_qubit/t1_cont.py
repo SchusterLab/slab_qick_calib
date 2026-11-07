@@ -672,7 +672,7 @@ class T1ContExperiment(QickExperiment):
         ax.hist(data["avgi_g"].flatten(), label="Ground State", **hist_params)
         ax.hist(data["avgi_e"].flatten(), label="Excited State", **hist_params)
         
-        ax.set_xlabel("I [ADC units]")
+        ax.set_xlabel("I (ADC units)")
         ax.set_ylabel("Probability")
         ax.legend()
         ax.set_title(f"Qubit {qubit} State Histogram")
@@ -741,9 +741,9 @@ class T1ContExperiment(QickExperiment):
         
         # Plot data for each measurement type
         data_labels = [
-            ("T1 Data", "I (ADC), $T =T_1$"),
-            ("Ground State", "I (ADC), $g$ state"),
-            ("Excited State", "I (ADC), $e$ state"),
+            ("T1 Data", "I (ADC units), $T =T_1$"),
+            ("Ground State", "I (ADC units), $g$ state"),
+            ("Excited State", "I (ADC units), $e$ state"),
             ("Normalized T1", "$(v_{t1}-v_g)/(v_e-v_g)$")
         ]
         
@@ -873,7 +873,7 @@ class T1ContExperiment(QickExperiment):
         # Data types to plot
         data_types = ['t1', 'g', 'e']
         data_labels = ['T1 Data', 'Ground State', 'Excited State']
-        data_ylabels = ['I (ADC), $T =T_1$', 'I (ADC), $g$ state', 'I (ADC), $e$ state']
+        data_ylabels = ['I (ADC units), $T =T_1$', 'I (ADC units), $g$ state', 'I (ADC units), $e$ state']
         
         # Plot uniform filter results (left column)
         for i, (data_type, label, ylabel) in enumerate(zip(data_types, data_labels, data_ylabels)):

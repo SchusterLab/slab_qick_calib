@@ -215,7 +215,7 @@ class T1StarkPowerQuadMulti(QickExperimentLoop):
         df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[q]
         xlabel = "Gain / Max Gain"
         title = (
-            f"$T_1$ Stark Q{q} Freq: {df}, Delay Time: {self.cfg.expt.wait_time} $\mu$s"
+            rf"$T_1$ Stark Q{q} Detuning: {df:.1f} MHz, Delay Time: {self.cfg.expt.wait_time:.4g} $\mu$s"
         )
 
         fig, ax = plt.subplots(1, 1, figsize=(6, 3))
@@ -224,7 +224,7 @@ class T1StarkPowerQuadMulti(QickExperimentLoop):
         # ax[1].plot(data["xpts"], data["avgi_e"])
         # ax[2].plot(data["xpts"], data["avgi_g"])
         # ax[3].set_xlabel(xlabel)
-        ax.set_ylabel("I (ADC Units)")
+        ax.set_ylabel("I (ADC units)")
 
         # ax[3].plot(data["xpts"], data['t1'])
         # ax[3].set_ylabel("$T_1$ / $T_{1,ave}$")
@@ -234,7 +234,7 @@ class T1StarkPowerQuadMulti(QickExperimentLoop):
         if show_hist:  # Plot histogram of shots if show_hist is True
             fig2, ax = plt.subplots(1, 1, figsize=(3, 3))
             ax.plot(data["bin_centers"], data["hist"] / np.sum(data["hist"]), "o-")
-            ax.set_xlabel("I [ADC units]")
+            ax.set_xlabel("I (ADC units)")
             ax.set_ylabel("Probability")
 
 
@@ -436,11 +436,11 @@ class T1StarkPowerContTimeExperiment(QickExperiment2DSimple):
         dv = data["avgi_e"] - data["avgi_g"]
         norm_data = (data["avgi"] - data["avgi_g"]) / dv
         qubit = self.cfg.expt.qubit
-        df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge
+        df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[qubit[0]]
         y_sweep = data["ypts"]
-        xlabel = "Gain Sq"
+        xlabel = "Gain² / Max Gain²"
         ylabel = "Time (hrs)"
-        title = f"$T_1$ Stark Q{qubit[0]} Freq: {df}"
+        title = f"$T_1$ Stark Q{qubit[0]} Detuning: {df:.1f} MHz"
         fig, ax = plt.subplots(1, 1, figsize=(6, 6))
         plt.pcolormesh(
             data["xpts"] ** 2 / np.max(data["xpts"] ** 2), y_sweep, norm_data, label="I"
@@ -657,11 +657,11 @@ class T1StarkPowerContTime(QickExperiment2DSimple):
         dv = data["avgi_e"] - data["avgi_g"]
         norm_data = (data["avgi"] - data["avgi_g"][:, np.newaxis]) / dv[:, np.newaxis]
         qubit = self.cfg.expt.qubit
-        df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge
+        df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[qubit[0]]
         y_sweep = data["ypts"]
-        xlabel = "Gain Sq"
+        xlabel = "Frequency (MHz)"
         ylabel = "Time (hrs)"
-        title = f"$T_1$ Stark Q{qubit[0]} Freq: {df}"
+        title = f"$T_1$ Stark Q{qubit[0]} Detuning: {df:.1f} MHz"
         fig, ax = plt.subplots(1, 1, figsize=(6, 6))
         plt.pcolormesh(data["fpts"], y_sweep, norm_data, label="I")
         plt.colorbar()

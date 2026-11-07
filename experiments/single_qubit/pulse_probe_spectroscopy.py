@@ -34,10 +34,11 @@ from ..general.qick_experiment import (
 from ..general.qick_program import QickProgram
 
 from ...analysis import fitting as fitter
+from ...helpers import rfboard
 FIT_FUNC = fitter.lorfunc
 FITTER_FUNC = fitter.fitlor
 XLABEL = "Qubit Frequency (MHz)"
-YLABEL = "Qubit Gain (DAC level)"
+YLABEL = "Qubit Gain (DAC units)"
 DCYLABEL = "DC Bias (V)"
 
 class QubitSpecProgram(QickProgram):
@@ -365,7 +366,7 @@ class QubitSpec(QickExperiment):
 
 
         if params.get("flux", False):
-            flux_params = {"flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi], # DAC channel for flux pulse
+            flux_params = {"flux_chan": rfboard.fast_flux_ch(self.cfg, qi), # DAC channel for flux pulse
             "flux_gain": self.cfg.device.qubit.sweet_spot_ac[qi], # Gain for flux pulse
             "flux_lead_time": 0.045, # Time to apply flux pulse before qubit pulse (μs)
             "flux_trail_time": 0.025, # Time to keep flux pulse on after qubit pulse (μs)
@@ -511,9 +512,9 @@ class QubitSpec(QickExperiment):
         xlabel = "Qubit Frequency (MHz)"
 
         # Set up plot title
-        title = f"Spectroscopy Q{self.cfg.expt.qubit[0]} (Gain {self.cfg.expt.gain})"
+        title = f"Spectroscopy Q{self.cfg.expt.qubit[0]} (Gain {self.cfg.expt.gain:.4g})"
         if self.cfg.expt.flux:
-            title += f" (Flux Gain {self.cfg.expt.flux_gain})"
+            title += f" (Flux Gain {self.cfg.expt.flux_gain:.4g})"
         if self.cfg.expt.checkEF:
             title = "EF " + title
 
@@ -521,7 +522,7 @@ class QubitSpec(QickExperiment):
         # Index 2 is frequency, index 3 is kappa
         caption_params = [
             {"index": 2, "format": "$f$: {val:.6} MHz"},
-            {"index": 3, "format": "$\kappa$: {val:.3} MHz"},
+            {"index": 3, "format": r"$\kappa$: {val:.3} MHz"},
         ]
 
         # Display the results
@@ -1038,7 +1039,9 @@ class QubitSpecTime(QickExperiment2DSimple):
         if normalize:
             for i in range(len(z)):
                 z[i, :] = z[i, :] / np.median(z[i, :])
-        clabel = f"Normalized {signal}" if normalize else f"{signal} (ADC units)"
+        signal_name = {"amps": "Amplitude", "avgi": "I", "avgq": "Q", "phases": "Phase"}.get(signal, signal)
+        signal_unit = "radians" if signal == "phases" else "ADC units"
+        clabel = f"Normalized {signal_name}" if normalize else f"{signal_name} ({signal_unit})"
 
         created_fig = ax is None
         if created_fig:

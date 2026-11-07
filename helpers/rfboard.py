@@ -9,6 +9,7 @@ Frequencies in the config are stored in MHz; the ``soc.rfb_*`` methods expect GH
 so conversion is handled internally.
 """
 
+import math
 import time
 
 
@@ -189,6 +190,80 @@ def setup_qubit_drive_chain(
     return {"DAC_ch": dac_ch, "drive_freq": drive_freq}
 
 
+def _has_flux_line(cfg, qubit, ch_key, flag_key):
+    """Check one kind of flux line; a missing flag counts as present if the channel key exists."""
+    dacs = cfg.hw.soc.dacs
+    if not hasattr(dacs, "flux") or ch_key not in dacs.flux:
+        return False
+    if flag_key not in dacs.flux:
+        return True
+    return bool(dacs.flux[flag_key][qubit])
+
+
+def has_fast_flux(cfg, qubit):
+    """
+    Whether a qubit has a fast-flux DAC line (``hw.soc.dacs.flux.ch``).
+
+    Reads ``hw.soc.dacs.flux.fast_enabled[qubit]``. Configs with ``ch`` but no
+    ``fast_enabled`` flag count as having the line, so older configs keep working.
+
+    Args:
+        cfg: Configuration AttrDict
+        qubit: Qubit index
+
+    Returns:
+        bool: True if the qubit's fast-flux settings apply
+    """
+    return _has_flux_line(cfg, qubit, "ch", "fast_enabled")
+
+
+def has_dc_flux(cfg, qubit):
+    """
+    Whether a qubit has a DC bias line (``hw.soc.dacs.flux.dc_ch``).
+
+    Reads ``hw.soc.dacs.flux.dc_enabled[qubit]``. Configs with ``dc_ch`` but no
+    ``dc_enabled`` flag count as having the line, so older configs keep working.
+
+    Args:
+        cfg: Configuration AttrDict
+        qubit: Qubit index
+
+    Returns:
+        bool: True if the qubit's DC bias settings apply
+    """
+    return _has_flux_line(cfg, qubit, "dc_ch", "dc_enabled")
+
+
+def fast_flux_ch(cfg, qubit):
+    """
+    Fast-flux DAC channel for a qubit.
+
+    Raises:
+        ValueError: If the qubit has no fast-flux line in the config.
+    """
+    if not has_fast_flux(cfg, qubit):
+        raise ValueError(
+            f"Qubit {qubit} has no fast-flux line: set hw.soc.dacs.flux.ch[{qubit}] "
+            f"and fast_enabled[{qubit}] = true in the config"
+        )
+    return cfg.hw.soc.dacs.flux.ch[qubit]
+
+
+def dc_flux_ch(cfg, qubit):
+    """
+    DC bias channel for a qubit.
+
+    Raises:
+        ValueError: If the qubit has no DC bias line in the config.
+    """
+    if not has_dc_flux(cfg, qubit):
+        raise ValueError(
+            f"Qubit {qubit} has no DC bias line: set hw.soc.dacs.flux.dc_ch[{qubit}] "
+            f"and dc_enabled[{qubit}] = true in the config"
+        )
+    return cfg.hw.soc.dacs.flux.dc_ch[qubit]
+
+
 def set_dc_bias(qubit, soc, cfg, dc_val=None, cfg_file=None, verbose=True):
     """
     Set the DC bias for a given qubit's flux line.
@@ -208,10 +283,7 @@ def set_dc_bias(qubit, soc, cfg, dc_val=None, cfg_file=None, verbose=True):
         dict: ``{"dc_ch", "dc_val"}``
     """
     hw = cfg.hw.soc
-    if not hasattr(hw.dacs, "flux"):
-        raise ValueError("No flux DAC section in config")
-
-    dc_ch = hw.dacs.flux.dc_ch[qubit]
+    dc_ch = dc_flux_ch(cfg, qubit)
     if dc_val is None:
         dc_val = hw.dacs.flux.dc_val[qubit]
     else:
@@ -227,6 +299,108 @@ def set_dc_bias(qubit, soc, cfg, dc_val=None, cfg_file=None, verbose=True):
         config.save(cfg, cfg_file)
 
     return {"dc_ch": dc_ch, "dc_val": dc_val}
+
+
+def ramp_dc_bias(soc, bias_ch, target=0.0, step=0.01, delay=0.05, verbose=True):
+    """
+    Gradually ramp an RF-board DC bias output from its current value to ``target``.
+
+    Reads the present setpoint from the board with ``soc.rfb_get_bias``, so it works
+    whatever the line was left at, then moves toward ``target`` in equal increments
+    of at most ``step`` volts, waiting ``delay`` seconds after each. Does not touch
+    the config (dc_val).
+
+    Args:
+        soc: QICK SoC object
+        bias_ch: RF-board bias channel, e.g. ``dc_flux_ch(cfg, qi)``
+        target: Final voltage in V (default: 0)
+        step: Largest voltage change per step in V (default: 0.01)
+        delay: Wait after each step in s (default: 0.05)
+        verbose: Print the start and end values (default: True)
+
+    Returns:
+        float: Final setpoint read back from the board
+    """
+    if step <= 0:
+        raise ValueError("step must be positive")
+
+    start = float(soc.rfb_get_bias(bias_ch))
+    n_steps = max(1, math.ceil(abs(target - start) / step))
+    for i in range(1, n_steps + 1):
+        soc.rfb_set_bias(bias_ch, start + (target - start) * i / n_steps)
+        time.sleep(delay)
+
+    final = float(soc.rfb_get_bias(bias_ch))
+    if verbose:
+        print(f"DC bias ch {bias_ch}: ramped {start:.6f} V -> {final:.6f} V in {n_steps} steps")
+    return final
+
+
+def ramp_qubit_dc_bias(qubit, soc, cfg=None, target=0.0, step=0.01, delay=0.05, cfg_file=None,
+                       verbose=True):
+    """
+    Gradually ramp a qubit's DC bias line from its current value to ``target``.
+
+    The channel is looked up from the config as ``hw.soc.dacs.flux.dc_ch[qubit]``
+    (raises if the qubit has no DC bias line) and ramped with ``ramp_dc_bias``.
+    Does not touch the config (dc_val).
+
+    Args:
+        qubit: Qubit index
+        soc: QICK SoC object
+        cfg: Configuration AttrDict (not needed if cfg_file is given)
+        target: Final voltage in V (default: 0)
+        step: Largest voltage change per step in V (default: 0.01)
+        delay: Wait after each step in s (default: 0.05)
+        cfg_file: Config YAML path; if given, the channel is read from this file,
+            so manual edits (e.g. to dc_ch) are picked up
+        verbose: Print the qubit, channel, and start/end values (default: True)
+
+    Returns:
+        float: Final setpoint read back from the board
+    """
+    if cfg_file is not None:
+        from . import config
+        cfg = config.load(cfg_file)
+    elif cfg is None:
+        raise ValueError("Pass cfg or cfg_file")
+
+    bias_ch = dc_flux_ch(cfg, qubit)
+    start = float(soc.rfb_get_bias(bias_ch))
+    final = ramp_dc_bias(soc, bias_ch, target=target, step=step, delay=delay, verbose=False)
+    if verbose:
+        print(f"Qubit {qubit} (DC ch {bias_ch}): ramped {start:.6f} V -> {final:.6f} V")
+    return final
+
+
+class RFBoardBias:
+    """
+    Bias source for the flux sweeps (ResSpecFlux, QubitSpecFlux): an RF-board DC bias output, values in V.
+
+    Sweep points are set directly; ``ramp`` moves gradually with ``ramp_dc_bias``.
+    See helpers.yoko.YokoBias for the same interface on a Yokogawa current source.
+    """
+
+    unit = "V"
+    label = "DC Bias (V)"
+
+    def __init__(self, soc, bias_ch, step=0.01, delay=0.05):
+        self.soc = soc
+        self.bias_ch = bias_ch
+        self.step = step
+        self.delay = delay
+        self.name = f"rfboard ch {bias_ch}"
+
+    def get(self):
+        return float(self.soc.rfb_get_bias(self.bias_ch))
+
+    def set(self, value):
+        """Move to a sweep point (instant)."""
+        self.soc.rfb_set_bias(self.bias_ch, float(value))
+
+    def ramp(self, value):
+        """Move to a new value before a sweep (gradual)."""
+        return ramp_dc_bias(self.soc, self.bias_ch, target=float(value), step=self.step, delay=self.delay)
 
 
 def set_bandpass_rf(
@@ -463,8 +637,8 @@ def apply_config_rf_settings(soc, cfg, qubit=None, cfg_file=None):
             _update_active_state(cfg, "dac_qubit", dac_q_ch, dac_q_fc, dac_q_bw,
                                  dac_q_ftype, qubit=qi, attn1=dac_q_attn1, attn2=dac_q_attn2)
 
-        # --- DC bias (only if flux section with dc_ch exists) ---
-        if hasattr(hw.dacs, "flux") and hasattr(hw.dacs.flux, "dc_ch"):
+        # --- DC bias (only for qubits with a DC bias line) ---
+        if has_dc_flux(cfg, qi):
             dc_ch = hw.dacs.flux.dc_ch[qi]
             dc_val = hw.dacs.flux.dc_val[qi]
             soc.rfb_set_bias(dc_ch, float(dc_val))
@@ -560,7 +734,7 @@ def activate_qubit_rf(qubit, soc, cfg, cfg_file=None,
                              dac_q_ftype, qubit=qubit, attn1=dac_q_attn1, attn2=dac_q_attn2)
         parts.append(f"DAC-qb ch {dac_q_ch} (fc={dac_q_fc}, bw={dac_q_bw}, {dac_q_ftype})")
 
-    if "dc_bias" in channels and hasattr(hw.dacs, "flux") and hasattr(hw.dacs.flux, "dc_ch"):
+    if "dc_bias" in channels and has_dc_flux(cfg, qubit):
         dc_ch = hw.dacs.flux.dc_ch[qubit]
         dc_val = hw.dacs.flux.dc_val[qubit]
         soc.rfb_set_bias(dc_ch, float(dc_val))

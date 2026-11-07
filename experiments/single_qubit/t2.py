@@ -18,15 +18,29 @@ Additional features include:
 import numpy as np
 import time
 from qick import *
-from qick.asm_v2 import QickSweep1D
+from qick.asm_v2 import QickSweep1D, Waveform
 from tqdm import tqdm
 
 from ...analysis import fitting as fitter
+from ...helpers import rfboard
 from ..general.qick_experiment import QickExperiment, QickExperiment2DSimple
 from ..general.qick_flux_experiment import QickFluxSweep
 from ..general.qick_program import QickProgram
 
 from ...exp_handling.datamanagement import AttrDict
+
+# Wait-sweep points per period of ramsey_freq a Ramsey needs. analyze() resolves the sign of the
+# detuning assuming |detuning| < ramsey_freq, so the fringe |ramsey_freq - detuning| can reach
+# 2*ramsey_freq, which stays below Nyquist only with at least 4 points per period. Below it a
+# Ramsey's fit status is failed; echo/CPMG (fringe at ramsey_freq, aliased only below 2) just warn.
+MIN_PTS_PER_FRINGE = 4
+
+# tProc core cycles T2ProgramASM budgets per iteration of its pi-pulse loop (single-waveform pulse;
+# one more per extra waveform, e.g. flat_top). The loop takes ~13 core cycles (60 ns on bf1_soc,
+# pinned by where active-reset CPMG on S130 Quad2 Q3 started failing on 2026-10-26); one is margin.
+CPMG_LOOP_CORE_CYCLES = 14
+# Fraction of fifo_lead the core may fall behind over the whole pulse train
+CPMG_MAX_LAG_FRAC = 0.8
 
 
 class T2Program(QickProgram):
@@ -260,6 +274,25 @@ class T2ProgramASM(QickProgram):
     tProc instruction per pulse and overflows instruction memory), this uses
     open_loop/close_loop to repeat the pi-pulse + delay block in hardware.
 
+    Wave-FIFO throttling
+    --------------------
+    The tProc core issues a pulse every ~23 ns while the generator plays one
+    per inter-pulse period, so in a bare hardware loop the core runs ahead and
+    fills the 512-entry wave FIFO of the qubit port after ~520-950 pulses
+    (depending on the period). Pulses pushed after that, including the final
+    pi/2, are lost and the readout sees the qubit on the equator: no fringe at
+    any wait, from the first point of the sweep. Setting TPROC_CFG[11]
+    (helpers/tproc.py) did not prevent this on bf1_soc.
+
+    To bound the queue, every qubit pulse is scheduled ``fifo_lead`` us after
+    the reference time and the core executes ``wait(0)`` after each pi pulse,
+    i.e. it stalls until real time reaches the reference. The core therefore
+    never runs more than ``fifo_lead`` ahead of the generator and the FIFO
+    holds at most fifo_lead/period (+1) entries, independent of num_pi. The
+    reference is advanced by the rounded pulse length explicitly (not with
+    delay_auto, which would also add the lead), so the inter-pulse gap stays
+    exactly 2*tau and the "wait" tag still reads back one full segment.
+
     Only supports the standard CPMG path (no flux, acStark, or EF).
     """
 
@@ -293,31 +326,90 @@ class T2ProgramASM(QickProgram):
         )
         super().make_cfg_pulse(cfg.expt.qubit[0], cfg.device.qubit.f_ge, "pi_ge")
 
+    def _pulse_length_cycles_up(self, name):
+        """
+        Length of a defined pulse in us, rounded UP to a whole tProc cycle.
+
+        Used to advance the reference time past a pulse explicitly. Rounding up
+        guarantees the reference never advances less than the generator is busy,
+        so consecutive pulses can't pile up in the generator and drift late
+        relative to the (reference-timed) readout over a long train.
+
+        Summed from the pulse's waveforms rather than with get_length(): a const
+        or flat-top pulse keeps its length as a raw parameter that get_length()
+        can only convert once the sweep steps exist, after _body(). A fixed raw
+        length is its start value; int() raises if the length is swept.
+        """
+        pulse = self.pulses[name]
+        n_clk = 0
+        for w in pulse.waveforms:
+            wave = w if isinstance(w, Waveform) else self._get_wave(w)
+            n_clk += int(wave.length)
+        length = n_clk / pulse.ch_mgr.f_clk  # us, generator-rounded
+        cyc = self.soccfg.cycles2us(1)  # tProc timing clock period
+        return self.soccfg.cycles2us(int(np.ceil(length / cyc - 1e-9)))
+
     def _body(self, cfg):
         cfg = AttrDict(self.cfg)
         if self.adc_type == "dyn":
             self.send_readoutconfig(ch=self.adc_ch, name="readout", t=0)
 
         tau = cfg.expt.wait_time / cfg.expt.num_pi / 2
+        lead = cfg.expt.fifo_lead  # us the pulses are scheduled ahead of the reference
+        t_pi2 = self._pulse_length_cycles_up("pi2_prep")
+        t_pi = self._pulse_length_cycles_up("pi_ge")
 
-        # pi/2 preparation
-        self.pulse(ch=self.qubit_ch, name="pi2_prep", t=0.0)
-        self.delay_auto(t=tau, tag="wait_first_half")
+        # The core needs ~13 core cycles per iteration of the loop below. With a
+        # shorter inter-pulse period it falls behind by the deficit every pulse;
+        # nothing is late until the lag exceeds `lead`, but past that the readout
+        # goes out late. With active reset the late readout is still integrating
+        # when the first reset readout fires, that trigger is dropped, and every
+        # later value of the acquisition lands in the wrong slot: no fringe at any
+        # wait (S130 Quad2 Q3, 2026-10-26). Passive runs just get mistimed first
+        # points. Refuse rather than return either. The first-point gap is the
+        # compiled one: qick rounds the swept 2*tau start to whole cycles.
+        cyc = self.soccfg.cycles2us(1)
+        gap = self.soccfg.cycles2us(int(np.round(cfg.expt.start / cfg.expt.num_pi / cyc)))
+        min_period = t_pi + gap
+        n_waves = len(self.pulses["pi_ge"].waveforms)
+        t_loop = (CPMG_LOOP_CORE_CYCLES + n_waves - 1) / self.soccfg["tprocs"][0]["f_core"]
+        allowed = CPMG_MAX_LAG_FRAC * lead
+        lag = (cfg.expt.num_pi - 1) * max(0.0, t_loop - min_period)
+        if lag > allowed:
+            gap_cyc = np.ceil((t_loop - t_pi - allowed / (cfg.expt.num_pi - 1)) / cyc - 1e-9)
+            raise ValueError(
+                f"CPMG first-point period {1e3*min_period:.1f} ns (pi {1e3*t_pi:.1f} ns + gap) is "
+                f"shorter than the ~{1e3*t_loop:.0f} ns the tProc needs per pulse; over "
+                f"{cfg.expt.num_pi} pulses the core would fall {lag:.2f} us behind (limit "
+                f"{allowed:.2f} us = {CPMG_MAX_LAG_FRAC:g} x fifo_lead). Use start >= "
+                f"{cfg.expt.num_pi * gap_cyc * cyc:.3f} us, a longer pulse, or a larger fifo_lead."
+            )
+
+        # pi/2 preparation, played `lead` after the reference. Advance the
+        # reference by the pulse length, then the first half-segment.
+        self.pulse(ch=self.qubit_ch, name="pi2_prep", t=lead)
+        self.delay(t=t_pi2)
+        self.delay(t=tau, tag="wait_first_half")
 
         if cfg.expt.num_pi > 1:
-            # N-1 pi pulses in hardware loop
+            # N-1 pi pulses in a hardware loop: pulse at ref+lead, stall until
+            # real time reaches ref, then move ref past the pulse and the gap.
             self.open_loop(cfg.expt.num_pi - 1, "cpmg_loop")
-            self.pulse(ch=self.qubit_ch, name="pi_ge", t=0)
-            self.delay_auto(t=0, tag='pulse_time')
+            self.pulse(ch=self.qubit_ch, name="pi_ge", t=lead)
+            self.wait(t=0)
+            self.delay(t=t_pi)
             self.delay(t=2 * tau, tag="wait")
             self.close_loop()
 
         # Last pi pulse + final half-wait
-        self.pulse(ch=self.qubit_ch, name="pi_ge", t=0)
-        self.delay_auto(t=tau + 0.01, tag="wait_last_half")
+        self.pulse(ch=self.qubit_ch, name="pi_ge", t=lead)
+        self.wait(t=0)
+        self.delay(t=t_pi)
+        self.delay(t=tau + 0.01, tag="wait_last_half")
 
-        # pi/2 readout
-        self.pulse(ch=self.qubit_ch, name="pi2_read", t=0)
+        # pi/2 readout, then return to the normal frame (reference = end of the
+        # pi/2 + 0.01) so measure() places the readout and trigger as usual.
+        self.pulse(ch=self.qubit_ch, name="pi2_read", t=lead)
         self.delay_auto(t=0.01, tag="wait_rd")
 
         super().measure(cfg)
@@ -379,6 +471,8 @@ class T2Experiment(QickExperiment):
         - 'acStark': If True, applies an AC Stark pulse during the wait time (Ramsey only) (default: False)
         - 'checkEF': If True, measures the |e>-|f> transition (default: False)
         - 'num_pi': Number of π pulses for Echo/CPMG (default: 1 for 'echo', 0 for 'ramsey')
+        - 'fifo_lead': For CPMG with num_pi > 10 (hardware loop), how far ahead of real time the
+          tProc may queue pulses, in µs; bounds the wave-FIFO occupancy (default: 1.0)
 
         Args:
             cfg_dict (dict): Configuration dictionary.
@@ -436,10 +530,11 @@ class T2Experiment(QickExperiment):
             "checkEF": False,  # No EF transition check by default
             "qubit_chan": self.cfg.hw.soc.adcs.readout.ch[qi],  # Readout channel
             "flux": False,  # Whether to apply flux pulse during wait time
+            "fifo_lead": 1.0,  # CPMG hardware loop: how far (us) pulses are queued ahead of real time
         }
         if params.get("flux", False):
             flux_params = {
-                "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+                "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
                 "flux_gain": 0.1,
             }
             params_def = {**params_def, **flux_params}
@@ -522,8 +617,9 @@ class T2Experiment(QickExperiment):
         # span has to clear one DAC tick per step at that granularity, not at
         # num_pi+1 segments -- otherwise qick raises "requested sweep step is
         # smaller than the available resolution" for large num_pi.
-        num_pi = self.cfg.expt.num_pi
-        self.check_dac_timing(num_segments=2 * num_pi if num_pi > 0 else 1)
+        self.check_dac_timing(num_segments=self._wait_segments())
+        # After check_dac_timing, which can stretch the span and so coarsen the sampling
+        pts_per_fringe = self.check_fringe_sampling()
 
         # Create a 1D sweep for the wait time from start to start+span
         self.cfg.expt.wait_time = QickSweep1D(
@@ -550,8 +646,83 @@ class T2Experiment(QickExperiment):
         else:
             coef = 2 * self.cfg.expt.num_pi
         self.data["xpts"] = coef * self.data["xpts"]
+        self.data["fringe_pts_per_period"] = pts_per_fringe
 
         return self.data
+
+    def _wait_segments(self):
+        """Pieces the swept wait is split into: 2*num_pi half-segments for echo/CPMG, else 1."""
+        return 2 * self.cfg.expt.num_pi if self.cfg.expt.num_pi > 0 else 1
+
+    def _fringe_pts(self):
+        """
+        Wait points per period of ramsey_freq: inf for ramsey_freq = 0, a single point, or a flux
+        Ramsey. Needs only cfg.expt, so it also works on data loaded with from_h5file (no
+        soccfg); files saved before the flux option have no 'flux' key and count as no flux.
+        """
+        e = self.cfg.expt
+        rf = abs(e.ramsey_freq)
+        if rf == 0 or e.expts < 2 or (e.experiment_type == "ramsey" and "flux" in e and e.flux):
+            return np.inf
+        return (e.expts - 1) / (rf * e.span)
+
+    def check_fringe_sampling(self):
+        """
+        Check that the wait sweep samples the virtual-detuning fringe densely enough.
+
+        The second pi/2 pulse advances in phase by 360 * ramsey_freq per us of total wait, so
+        the fringe is sampled every span/(expts-1) us. In a Ramsey it sits at
+        |ramsey_freq - detuning| and can reach 2*ramsey_freq (see MIN_PTS_PER_FRINGE); past
+        Nyquist it folds back while the fit stays good, and analyze() reports a wrong new_freq
+        (2026-10-25, S130 Quad2 Q3: a 1.5 MHz fringe sampled every 2.9 us read as 0.09 MHz and
+        moved f_ge by 1.4 MHz), so analyze() fails a Ramsey's status below MIN_PTS_PER_FRINGE.
+        An echo or CPMG refocuses the detuning: its fringe is at ramsey_freq, aliases only below
+        2 points per period, and T2 survives that. A flux Ramsey is not checked: there the
+        fringe is set by the flux shift.
+
+        Returns:
+            Points per period of ramsey_freq, from _fringe_pts().
+        """
+        pts = self._fringe_pts()
+        if pts >= MIN_PTS_PER_FRINGE:
+            return pts
+        rf = abs(self.cfg.expt.ramsey_freq)
+        expts, span = self.cfg.expt.expts, self.cfg.expt.span
+        ramsey = self.cfg.expt.experiment_type == "ramsey"
+        step = span / (expts - 1)  # us of total wait per point
+
+        def down(x):  # 4 significant figures, rounded down so the suggestion clears the limit
+            return f"{x * (1 - 5e-4):.4g}"
+
+        nyquist = 1 / (2 * step)
+        rf_max = down(1 / (MIN_PTS_PER_FRINGE * step))
+        step_min = self._min_time_step() * self._wait_segments()  # check_dac_timing's floor
+        if MIN_PTS_PER_FRINGE * rf * step_min > 1:
+            # A shorter span is stretched back to (expts-1)*step_min and more expts stretch it
+            # in proportion, so the step can't get finer
+            fix = (f"The wait step can't go below {step_min:.4g} us with num_pi = "
+                   f"{self.cfg.expt.num_pi}: use ramsey_freq <= {rf_max} MHz (or fewer pi pulses).")
+        else:
+            fix = (f"Use span <= {down((expts - 1) / (MIN_PTS_PER_FRINGE * rf))} us, "
+                   f"expts >= {int(np.ceil(MIN_PTS_PER_FRINGE * rf * span)) + 1}, "
+                   f"or ramsey_freq <= {rf_max} MHz.")
+        where = f"the wait sweep ({step:.4g} us per point)"
+        if ramsey and pts < 2:
+            print(f"Warning: the {rf:.4g} MHz Ramsey fringe is above the {nyquist:.4g} MHz Nyquist "
+                  f"frequency of {where}: the fit sees an alias and the frequency correction is "
+                  f"wrong, so the fit status is failed. {fix}")
+        elif ramsey:
+            print(f"Warning: only {pts:.1f} points per period of the {rf:.4g} MHz Ramsey fringe in "
+                  f"{where}: a detuning of more than {nyquist - rf:.4g} MHz aliases with a good-looking "
+                  f"fit, so the fit status is failed. {fix}")
+        elif pts < 2:
+            print(f"Warning: the {rf:.4g} MHz fringe of this {self.cfg.expt.experiment_type} is above "
+                  f"the {nyquist:.4g} MHz Nyquist frequency of {where}: the fitted fringe frequency is "
+                  f"an alias (T2 is unaffected). {fix}")
+        else:
+            print(f"Warning: only {pts:.1f} points per period of the {rf:.4g} MHz fringe of this "
+                  f"{self.cfg.expt.experiment_type} in {where}: the decaying-sine fit is fragile. {fix}")
+        return pts
 
     def analyze(
         self,
@@ -734,6 +905,19 @@ class T2Experiment(QickExperiment):
             # Final status against the thresholds the caller asked for, using the
             # fit_err recomputed above
             self.get_status()
+            # A Ramsey fringe sampled too coarsely can alias and still fit well, with a wrong
+            # new_freq (see MIN_PTS_PER_FRINGE). Data saved before acquire() recorded the
+            # sampling gets it recomputed from the saved config.
+            ramsey = self.cfg.expt.experiment_type == "ramsey"
+            pts = data.get("fringe_pts_per_period")
+            if pts is None:
+                pts = self._fringe_pts()
+                if ramsey and pts < MIN_PTS_PER_FRINGE:
+                    print(f"Warning: only {pts:.2f} wait points per period of the "
+                          f"{abs(self.cfg.expt.ramsey_freq):.4g} MHz Ramsey fringe: it may have "
+                          f"aliased, so the fit status is failed.")
+            if ramsey and float(np.ravel(pts)[0]) < MIN_PTS_PER_FRINGE:
+                self.status = False
 
         return data
 
@@ -782,27 +966,27 @@ class T2Experiment(QickExperiment):
             name += f"{self.cfg.expt.num_pi} π pulses "
 
         # Set x-axis label
-        xlabel = "Wait Time ($\mu$s)"
+        xlabel = r"Wait Time ($\mu$s)"
 
         # Add EF prefix if checking EF transition
         ef = "EF " if self.cfg.expt.checkEF else ""
 
         # Create plot title
-        title = f"{ef} Ramsey {name}Q{q} (Freq: {self.cfg.expt.ramsey_freq:.4} MHz)"
+        title = f"{ef}Ramsey {name}Q{q} (detuning {self.cfg.expt.ramsey_freq:.4g} MHz)"
 
         # Set up caption parameters to display T2 and frequency values
         if self.cfg.expt.experiment_type == "echo":
             caption_params = [
-                {"index": 3, "format": "$T_2$ : {val:.4} $\pm$ {err:.2g} $\mu$s"},
-                {"index": 1, "format": "Freq. : {val:.3} $\pm$ {err:.1} MHz"},
+                {"index": 3, "format": r"$T_2$: {val:.4g} $\pm$ {err:.2g} $\mu$s"},
+                {"index": 1, "format": r"Frequency: {val:.3g} $\pm$ {err:.1g} MHz"},
             ]
         else:  # ramsey
             caption_params = [
                 {
                     "index": 3,
-                    "format": "$T_2$ : {val:.4} $\pm$ {err:.2g} $\mu$s",
+                    "format": r"$T_2$: {val:.4g} $\pm$ {err:.2g} $\mu$s",
                 },
-                {"index": 1, "format": "Freq. : {val:.3} $\pm$ {err:.1} MHz"},
+                {"index": 1, "format": r"Frequency: {val:.3g} $\pm$ {err:.1g} MHz"},
             ]
 
         # Two-frequency fits carry a second tone; the product model puts its
@@ -810,7 +994,7 @@ class T2Experiment(QickExperiment):
         if fit_twofreq:
             i_f2 = 7 if fit_twofreq == "product" else 6
             caption_params.append(
-                {"index": i_f2, "format": "Freq. 2 : {val:.3} $\pm$ {err:.1} MHz"}
+                {"index": i_f2, "format": r"Frequency 2: {val:.3g} $\pm$ {err:.1g} MHz"}
             )
 
         # Call parent class display method
@@ -982,7 +1166,7 @@ class T2FastFlux(QickFluxSweep):
         fig, ax = plt.subplots()
         ax.plot(gain_pts, t2_list, ".-")
         ax.set_xlabel("Flux Gain")
-        ax.set_ylabel("$T_2$ ($\mu$s)")
+        ax.set_ylabel(r"$T_2$ ($\mu$s)")
         self.save_fig(fig, suffix="_t2_vs_gain")
 
         if "freq_pts" in data:
@@ -991,7 +1175,7 @@ class T2FastFlux(QickFluxSweep):
             fig, ax = plt.subplots()
             ax.plot(freq_pts, t2_list, ".-")
             ax.set_xlabel("Frequency (MHz)")
-            ax.set_ylabel("$T_2$ ($\mu$s)")
+            ax.set_ylabel(r"$T_2$ ($\mu$s)")
             self.save_fig(fig, suffix="_t2_vs_freq")
 
             fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True)

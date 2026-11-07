@@ -370,7 +370,7 @@ def update_lo(file_name, field, value, qi, verbose=True, sig=4, rng_vals=None):
     )
 
 
-def init_config(file_name, num_qubits, type="full", t1=50, aliases="Qick001", ip="", flux=False):
+def init_config(file_name, num_qubits, type="full", t1=50, aliases="Qick001", ip="", flux=True):
     """
     Initialize a configuration file for quantum experiments with qubits.
     
@@ -387,8 +387,12 @@ def init_config(file_name, num_qubits, type="full", t1=50, aliases="Qick001", ip
         aliases: Identifier for the System-on-Chip (SoC) (default: "Qick001")
         ip: IP address for the device (default: "")
         flux: Whether to include flux control hardware and qubit flux parameters
-              (default: False). When True, adds dacs.flux section and qubit fields
-              f_ge_max, sweet_spot_dc, sweet_spot_ac.
+              (default: True). When True, adds dacs.flux section and qubit fields
+              f_ge_max, sweet_spot_dc, sweet_spot_ac. The per-qubit flags
+              dacs.flux.fast_enabled and dacs.flux.dc_enabled start False; set them
+              True for qubits that have a fast-flux DAC line / DC bias line. Once
+              dc_enabled is True, rfboard.activate_qubit_rf sets that qubit's DC
+              bias to dc_val.
 
     Returns:
         str: The YAML configuration string that was saved
@@ -554,6 +558,8 @@ def init_config(file_name, num_qubits, type="full", t1=50, aliases="Qick001", ip
     # Flux DAC section (only when flux control is enabled)
     if flux:
         soc["dacs"]["flux"] = {
+            "fast_enabled": init_array(False),  # Qubit has a fast-flux DAC line; if False, ch/nyquist/type are ignored
+            "dc_enabled": init_array(False),    # Qubit has a DC bias line; if False, dc_ch/dc_val are ignored
             "ch": init_array(0),              # DAC channel for flux control
             "dc_ch": init_array(0),           # DC bias channel number
             "dc_val": init_array(0),          # DC bias value (V)
@@ -562,6 +568,9 @@ def init_config(file_name, num_qubits, type="full", t1=50, aliases="Qick001", ip
             "quad_a": init_array(0),          # Quadratic coeff a: freq = a*g^2 + b*g + c
             "quad_b": init_array(0),          # Quadratic coeff b
             "quad_c": init_array(0),          # Quadratic coeff c
+            "dc_quad_a": init_array(0),       # DC model: freq = a*V^2 + b*V + c (V = DC bias, from QubitSpecFlux)
+            "dc_quad_b": init_array(0),       # DC quadratic coeff b
+            "dc_quad_c": init_array(0),       # DC quadratic coeff c
         }
 
     # Build rfboard_active from unique physical channels

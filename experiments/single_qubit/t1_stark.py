@@ -37,7 +37,7 @@ from ..general.qick_experiment import (
 )
 FIT_FUNC = fitter.expfunc
 FITTER_FUNC = fitter.fitexp
-XLABEL = "Wait Time ($\mu$s)"
+XLABEL = r"Wait Time ($\mu$s)"
 
 from .t1 import T1Program
 
@@ -217,11 +217,11 @@ class T1StarkExperiment(QickExperiment):
         df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[q]
         
         # Configure plot labels and title
-        title = f"$T_1$ Stark Q{q} Freq: {df}, Amp: {self.cfg.expt.stark_gain}"
+        title = f"$T_1$ Stark Q{q} Detuning: {df:.1f} MHz, Amplitude: {self.cfg.expt.stark_gain:.3g}"
         
         # Configure fit display parameters
         caption_params = [
-            {"index": 2, "format": "$T_1$ fit: {val:.3} $\pm$ {err:.2} $\mu$s"},
+            {"index": 2, "format": r"$T_1$ fit: {val:.3g} $\pm$ {err:.2g} $\mu$s"},
         ]
 
         # Use parent class display method with configured parameters
@@ -404,7 +404,7 @@ class T1StarkPowerExperiment(QickExperiment2DSimple):
         df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[qubit]
 
         # Configure plot titles and labels
-        title = f"T1 Stark Power Q{qubit} Freq: {df}"
+        title = f"T1 Stark Power Q{qubit} Detuning: {df:.1f} MHz"
         
         
         # Display main 2D plot using parent class method
@@ -424,7 +424,7 @@ class T1StarkPowerExperiment(QickExperiment2DSimple):
             ax[0].set_ylabel("Offset")
             ax[1].set_ylabel("Amplitude")
             ax[2].set_ylabel("T1 [μs]")
-            ax[0].set_title(f"T1 Stark Power Q{qubit} Freq: {df}")
+            ax[0].set_title(f"T1 Stark Power Q{qubit} Detuning: {df:.1f} MHz")
             ax[2].set_xlabel("Gain (DAC units)")
 
         # Plot individual decay curves for each gain setting
@@ -535,7 +535,7 @@ class T1StarkFreqExperiment(QickExperiment2DSimple):
         qubit = self.cfg.expt.qubit[0]
         gain = self.cfg.expt.stark_gain
 
-        title = f"T1 Stark Freq Q{qubit} Gain: {gain}"
+        title = f"T1 Stark Frequency Q{qubit} Gain: {gain:.3g}"
         ylabel = "Frequency [MHz]"
         super().display(plot_both=False, title=title, xlabel=XLABEL, ylabel=ylabel, **kwargs)
 
@@ -546,11 +546,11 @@ class T1StarkFreqExperiment(QickExperiment2DSimple):
             ax[1].plot(data["stark_freq_pts"], data["amp"])
             ax[2].plot(data["stark_freq_pts"], data["t1"])
 
-            ax[2].set_xlabel("Gain [DAC units]")
+            ax[2].set_xlabel("Frequency (MHz)")
             ax[0].set_ylabel("Offset")
             ax[1].set_ylabel("Amplitude")
             ax[2].set_ylabel("T1")
-            ax[0].set_title(f"T1 Stark Power Q{qubit} Gain: {gain}")
+            ax[0].set_title(f"T1 Stark Frequency Q{qubit} Gain: {gain:.3g}")
             # print(f'Quadratic Fit: {data['quad_fit'][0]:.3g}x^2 + {data['quad_fit'][1]:.3g}x + {data['quad_fit'][2]:.3g}')
         sns.set_palette("coolwarm", len(data["stark_freq_pts"]))
         fig, ax = plt.subplots(1, 1, figsize=(6, 6))
@@ -664,7 +664,7 @@ class T1StarkPowerSingle(QickExperiment):
         df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[q]
         xlabel = "Gain / Max Gain"
         title = (
-            f"$T_1$ Stark Q{q} Freq: {df}, Delay Time: {self.cfg.expt.wait_time} $\mu$s"
+            rf"$T_1$ Stark Q{q} Detuning: {df:.1f} MHz, Delay Time: {self.cfg.expt.wait_time:.4g} $\mu$s"
         )
 
         fig, ax = plt.subplots(2, 2, figsize=(8, 8))
@@ -673,10 +673,10 @@ class T1StarkPowerSingle(QickExperiment):
         ax[1].plot(data["xpts"], data["avgi_e"])
         ax[2].plot(data["xpts"], data["avgi_g"])
         ax[3].set_xlabel(xlabel)
-        ax[0].set_ylabel("I (ADC Units)")
+        ax[0].set_ylabel("I (ADC units)")
 
         ax[3].plot(data["xpts"], data["t1"])
-        ax[3].set_ylabel("$T_1$ / $T_{1,ave}$")
+        ax[3].set_ylabel("$T_1$ / mean $T_1$")
         fig.tight_layout()
 
 
@@ -827,14 +827,14 @@ class T1StarkPowerQuadSingle(QickExperimentLoop):
         df = self.cfg.expt.stark_freq - self.cfg.device.qubit.f_ge[q]
         xlabel = "Frequency (MHz)"
         title = (
-            f"$T_1$ Stark Q{q} Freq: {df}, Delay Time: {self.cfg.expt.wait_time} $\mu$s"
+            rf"$T_1$ Stark Q{q} Detuning: {df:.1f} MHz, Delay Time: {self.cfg.expt.wait_time:.4g} $\mu$s"
         )
 
         fig, ax = plt.subplots(1, 1, figsize=(6, 3))
         ax.set_title(title)
         ax.plot(data["f_pts"], data["avgi"])
         ax.set_xlabel(xlabel)
-        ax.set_ylabel("I (ADC Units)")
+        ax.set_ylabel("I (ADC units)")
 
         fig.tight_layout()
         plt.show()
@@ -924,7 +924,7 @@ class T1StarkPowerQuad2D(QickExperiment2DSimple):
         df2 = self.cfg.expt.stark_freq_neg - self.cfg.device.qubit.f_ge[qubit]
 
         self.data['xpts']=self.data['f_pts']
-        title = f"T1 Stark Power Q{qubit} Freqs: {df1}, {df2}"
+        title = f"T1 Stark Power Q{qubit} Detunings: {df1:.1f}, {df2:.1f} MHz"
         ylabel = "Time (hr)"
 
         super().display(plot_both=plot_both, title=title, xlabel=self.xlabel, ylabel=ylabel, **kwargs)
@@ -936,7 +936,7 @@ class T1StarkPowerQuad2D(QickExperiment2DSimple):
             ax.set_ylabel('Sweep Index')
             ax.set_title(f'Normalized T1 - {title}')
             cbar = fig.colorbar(im, ax=ax)
-            cbar.set_label('T1 / T1_avg')
+            cbar.set_label('$T_1$ / mean $T_1$')
             fig.tight_layout()
             plt.show()
 

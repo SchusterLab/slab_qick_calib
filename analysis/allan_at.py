@@ -361,6 +361,14 @@ def perform_analysis_at(tt, fname='def', param='t1', qubit_list=None,
         'lorentz_two': lorentz_model_two,
     }
 
+    _fit_labels = {
+        'power_law': 'power-law',
+        'lorentzian': 'Lorentzian',
+        'combined': 'power-law + Lorentzian',
+        'combined_two': 'power-law + two-Lorentzian',
+        'lorentz_two': 'two-Lorentzian',
+    }
+
     for i in qubit_list:
         times_filtered = np.array(tt[i]['time']) - np.min(np.array(tt[i]['time']))
         par_filtered = np.array(tt[i][param])
@@ -449,7 +457,7 @@ def perform_analysis_at(tt, fname='def', param='t1', qubit_list=None,
                     )
                     axes[1].loglog(
                         tau_smooth, model_func(tau_smooth, *popt), "k-",
-                        linewidth=1, label=f"{i} {model_name} fit",
+                        linewidth=1, label=f"{i} {_fit_labels.get(model_name, model_name)} fit",
                     )
                     qubit_results['fit_results'][model_name] = {
                         'popt': popt, 'pcov': pcov,

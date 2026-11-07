@@ -190,6 +190,35 @@ def _wrap_display_method(method):
     return wrapper
 
 
+class _PlainNumber(float):
+    """A float whose formatting avoids exponent notation for ordinary magnitudes.
+
+    Fit captions use precision specs such as "{err:.2g}", which print 150 as "1.5e+02"
+    and 1523 as "1.52e+03". For 1e-4 <= |x| < 1e6 this keeps the same number of
+    significant digits but writes the number out: "150", "1520".
+    """
+
+    def __format__(self, spec):
+        s = format(float(self), spec)
+        x = float(self)
+        if "e" not in s or not np.isfinite(x) or not 1e-4 <= abs(x) < 1e6:
+            return s
+        if spec and spec[-1] not in "gG" and not spec[-1].isdigit():
+            return s                       # an explicit "e" or other type was asked for
+        prec = spec.rsplit(".", 1)[1].rstrip("gG") if "." in spec else ""
+        sig = int(prec) if prec.isdigit() and int(prec) > 0 else 6
+        decimals = sig - 1 - int(np.floor(np.log10(abs(x))))
+        return f"{round(x, decimals):.{max(decimals, 0)}f}"
+
+
+def _plain(v):
+    """Wrap scalar floats in _PlainNumber for caption formatting; leave anything else
+    (integers never switch to exponent notation)."""
+    if isinstance(v, (float, np.floating)):
+        return _PlainNumber(v)
+    return v
+
+
 class DisplayManager:
     """
     Utility class for display operations.
@@ -246,7 +275,7 @@ class DisplayManager:
         elif plot_amps:
             fig, ax = plt.subplots(2, 1, figsize=DisplayManager.scale_figsize((8, 10), display))
             ydata_lab = ["amps", "phases"]
-            ylabels = ["Amplitude (ADC level)", "Phase (radians)"]
+            ylabels = ["Amplitude (ADC units)", "Phase (radians)"]
         else:
             if ax is None:
                 fig, a = plt.subplots(1, 1, figsize=DisplayManager.scale_figsize((7, 4), display))
@@ -300,14 +329,14 @@ class DisplayManager:
                         ind = param["index"]
                         if pCov is not None:
                             caption += param["format"].format(
-                                val=p[ind], err=np.sqrt(pCov[ind, ind])
+                                val=_plain(p[ind]), err=_plain(np.sqrt(pCov[ind, ind]))
                             )
                         else:
-                            caption += param["format"].format(val=p[ind], err=0)
+                            caption += param["format"].format(val=_plain(p[ind]), err=0)
                     else:
                         var = param["index"]
                         caption += param["format"].format(
-                            val=data[var + "_" + ydata]
+                            val=_plain(data[var + "_" + ydata])
                         )
             
             # Plot fit curve
@@ -447,6 +476,11 @@ class QickExperiment(Experiment):
             * self.cfg.device.readout.rounds_base
         )
 
+    def _min_time_step(self):
+        """Finest swept time step in us: the larger of the tProc and qubit-generator clock periods."""
+        qubit_ch = self.cfg.hw.soc.dacs.qubit.ch[self.cfg.expt.qubit[0]]
+        return max(self.soccfg.cycles2us(1, gen_ch=qubit_ch), self.soccfg.cycles2us(1))
+
     def check_dac_timing(self, num_segments=1):
         """
         Check that the sweep step size is larger than the DAC minimum time step.
@@ -455,10 +489,7 @@ class QickExperiment(Experiment):
         Args:
             num_segments: Number of segments per point (1 for T1, num_pi+1 for T2 echo)
         """
-        qi = self.cfg.expt.qubit[0]
-        qubit_ch = self.cfg.hw.soc.dacs.qubit.ch[qi]
-        # Use the more conservative (larger) of the tproc and DAC clock periods
-        min_step = max(self.soccfg.cycles2us(1, gen_ch=qubit_ch), self.soccfg.cycles2us(1))
+        min_step = self._min_time_step()
 
         expts = self.cfg.expt.expts
         span = self.cfg.expt.span
@@ -559,13 +590,17 @@ class QickExperiment(Experiment):
         return data
 
     def _get_final_delay(self):
-        """Get appropriate final delay based on active reset configuration."""
+        """Get appropriate final delay based on active reset configuration.
+
+        With active reset the wait is device.readout.reset_delay[qi] when the config
+        has that field (time for leakage the ge reset can't undo to decay), else 1 us.
+        """
+        qi = self.cfg.expt.qubit[0]
         if "active_reset" in self.cfg.expt and self.cfg.expt.active_reset:
-            #return self.cfg.device.readout.readout_length[self.cfg.expt.qubit[0]]+4
-            #return 10
-            return 1
+            ro = self.cfg.device.readout
+            return ro.reset_delay[qi] if "reset_delay" in ro else 1
         else:
-            return self.cfg.device.readout.final_delay[self.cfg.expt.qubit[0]]
+            return self.cfg.device.readout.final_delay[qi]
 
     def analyze(
         self,
@@ -754,7 +789,7 @@ class QickExperiment(Experiment):
             )
         except:
             pass
-        ax.set_xlabel("I [ADC units]")
+        ax.set_xlabel("I (ADC units)")
         ax.set_ylabel("Probability")
 
     def save_fig(self, fig, suffix=''):
@@ -995,13 +1030,31 @@ class QickExperiment(Experiment):
                 print(f"Unexpected parameters found in params: {unexpected_params}")
 
     def configure_reset(self):
-        """Configure active reset parameters for the experiment."""
+        """Configure active reset parameters for the experiment.
+
+        The reset threshold defaults to device.readout.threshold plus, when the config
+        has it, device.readout.reset_thr_offset (ADC units). Keeping a reset-specific
+        offset in its own field means a later passive HistogramExperiment.update() of
+        the threshold does not silently drop it.
+
+        reset_f defaults to device.readout.reset_f when the config has it, else False: a
+        pi_ef after every reset round but the last, so a qubit the readout left in |f> is
+        reset by the next round (needs reset >= 2 and a calibrated pi_ef / f_ef).
+        """
         qi = self.cfg.expt.qubit[0]
+        ro = self.cfg.device.readout
+        thr_offset = ro.reset_thr_offset[qi] if "reset_thr_offset" in ro else 0.0
+        if not np.isfinite(thr_offset):
+            thr_offset = 0.0
+        # a field added by config.update_readout for one qubit holds NaN for the others
+        reset_f = ro.reset_f[qi] if "reset_f" in ro else False
+        reset_f = bool(reset_f) and reset_f == reset_f
         params_def = dict(
-            threshold_v=self.cfg.device.readout.threshold[qi],
+            threshold_v=ro.threshold[qi] + thr_offset,
             read_wait=0.1,
             extra_delay=0.2 + 1.55/self.cfg.device.readout.kappa[qi],
             reset=self.cfg.device.readout.reset[qi],
+            reset_f=reset_f,
         )
         self.cfg.expt = {**params_def, **self.cfg.expt}
 
@@ -1267,13 +1320,13 @@ class QickExperiment2DBase(QickExperimentLoop):
             # Create 2-panel figure for I and Q
             fig, ax = plt.subplots(2, 1, figsize=DisplayManager.scale_figsize((8, 10), display))
             ydata_lab = ["avgi", "avgq"]
-            ylabels = ["I (ADC level)", "Q (ADC level)"]
+            ylabels = ["I (ADC units)", "Q (ADC units)"]
             fig.suptitle(title)
         elif plot_amps:
             # Create 2-panel figure for amplitude and phase
             fig, ax = plt.subplots(2, 1, figsize=DisplayManager.scale_figsize((8, 10), display))
             ydata_lab = ["amps", "phases"]
-            amp_label = "Normalized Amplitude" if kwargs.pop("normalized", False) else "Amplitude (ADC level)"
+            amp_label = "Normalized Amplitude" if kwargs.pop("normalized", False) else "Amplitude (ADC units)"
             ylabels = [amp_label, "Phase (radians)"]
             fig.suptitle(title)
         else:
@@ -1283,7 +1336,7 @@ class QickExperiment2DBase(QickExperimentLoop):
             ax.set_title(title)
             ydata_lab = ["avgi"]
             ax = [ax]
-            ylabels = ["I (ADC level)"]
+            ylabels = ["I (ADC units)"]
 
         # Create 2D color plot for each data set
         for i, ydata in enumerate(ydata_lab):
@@ -1465,10 +1518,13 @@ class QickExperiment2D(QickExperiment2DBase):
 class LivePlotter:
     """Live plotting helper using IPython.display for Jupyter notebooks.
 
-    Creates a 4-panel heatmap (Amps, Phases, AvgI, AvgQ) that updates
+    Creates a 4-panel heatmap (amplitude, phase, I, Q) that updates
     in-place during 2D acquisition loops.  Updates are throttled to avoid
     overwhelming the VSCode notebook renderer.
     """
+
+    # Panel titles for the amps, phases, avgi, avgq data, worded like the static displays
+    TITLES = ["Amplitude (ADC units)", "Phase (radians)", "I (ADC units)", "Q (ADC units)"]
 
     def __init__(self, display_mode=None, xlabel=None, ylabel=None, logy=False,
                  update_interval=5.0):
@@ -1534,10 +1590,9 @@ class LivePlotter:
             yvals = np.array(y_sweep[0]["pts"][:amps.shape[0]])
 
             datasets = [amps, phases, avgi, avgq]
-            titles = ["Amps", "Phases", "AvgI", "AvgQ"]
 
             if self.fig is None:
-                self._create_figure(xvals, yvals, datasets, titles)
+                self._create_figure(xvals, yvals, datasets, self.TITLES)
                 img = self._render_to_image()
                 self._display_handle = ipy_display(img, display_id=True)
                 if step is not None and total is not None:
@@ -1595,9 +1650,8 @@ class LivePlotter:
 
     def _update_figure(self, xvals, yvals, datasets):
         """Redraw pcolormesh on existing axes (y-axis grows each iteration)."""
-        titles = ["Amps", "Phases", "AvgI", "AvgQ"]
         for i, (ax, cb, d, title) in enumerate(
-            zip(self.axs.flat, self.colorbars, datasets, titles)
+            zip(self.axs.flat, self.colorbars, datasets, self.TITLES)
         ):
             ax.clear()
             mesh = ax.pcolormesh(xvals, yvals, d, cmap="viridis", shading="auto",

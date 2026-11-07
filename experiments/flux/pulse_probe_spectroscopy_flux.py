@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from tqdm import tqdm
 
-from ...helpers import config
+from ...helpers import config, rfboard
 from ...exp_handling.datamanagement import AttrDict
 from ..general.qick_experiment import QickExperiment2DSimple
 from ..general.qick_flux_experiment import QickFluxSweep
@@ -26,27 +26,66 @@ from ..single_qubit.resonator_spectroscopy import ResSpec
 from .qubit_spec_predistorted import QubitSpecPredist
 
 
+def _get_E_C(config_file, qi, Ec=None):
+    """Charging energy in MHz for transmon flux fits: Ec if given, else the _model.yml value, else 200."""
+    if Ec is not None:
+        return float(Ec)
+    try:
+        model_cfg = config.load(config_file[0:-4] + "_model.yml")
+        if hasattr(model_cfg, "Ec") and model_cfg.Ec[qi] is not None:
+            return model_cfg.Ec[qi] * 1000  # GHz -> MHz
+    except (FileNotFoundError, OSError):
+        pass
+    return 200.0
+
+
 class QubitSpecFlux(QickExperiment2DSimple):
     """
     2D pulse probe spectroscopy: frequency (X) × DC bias (Y).
 
-    Sweeps a fixed frequency span for each DC bias setpoint using the SoC bias port.
-    Hardware DC is set per-row via soc.rfb_set_bias(bias_chan, volts).
+    Sweeps a fixed frequency span for each DC bias setpoint.
+
+    The bias comes from the RF-board DC output by default. Pass ``bias_source`` to
+    use another source, e.g. ``helpers.yoko.YokoBias(yoko)`` for a Yokogawa current
+    source or ``YokoVoltageBias(yoko)`` for one in voltage mode; dc_start/dc_stop (and
+    bias_table_V) are then in that source's unit (mA or V). A bias source has
+    ``get()``, ``set(value)`` (each sweep point), ``ramp(value)`` (before the sweep),
+    and ``unit``, ``label``, ``name`` attributes. The fit results (sweet spot,
+    quadratic coefficients) are in the same unit, which update() records in the config
+    as hw.soc.dacs.flux.dc_bias_unit.
 
     Parameters (in params dict):
       # Spectroscopy (inner 1D, same as QubitSpec)
       - 'span' (MHz), 'expts' (# points), 'reps', 'gain', 'pulse_type', 'checkEF', etc.
 
       # Flux/DC sweep (outer 2D)
-      - 'dc_start' (V): start of DC sweep
-      - 'dc_stop'  (V): end of DC sweep
+      - 'dc_start': start of DC sweep (V on the RF board, the source's unit otherwise)
+      - 'dc_stop': end of DC sweep
       - 'expts_dc' (# rows)
-      - 'bias_chan' (int): SoC DC channel to use
+      - 'bias_chan' (int): RF-board DC channel (default: hw.soc.dacs.flux.dc_ch[qi]);
+        not used with bias_source
       - 'dc_settle' (s): sleep after setting bias (optional)
-      - 'dc_verify_print' (bool): print readback line per row (optional)
+      - 'dc_verify_print' (bool): print set/readback line per row (optional)
+      - 'ramp_step' (V), 'ramp_delay' (s): RF board only; before the sweep, the bias is
+        ramped from its current value to dc_start in steps of at most ramp_step, waiting
+        ramp_delay after each (a bias_source ramps with its own settings)
+
+      # Readout tracking (the resonator moves with flux); without these the readout
+      # frequency stays at the config value for every bias
+      - 'recenter_res' (bool): at each bias, scan the resonator over recenter_res_span (MHz,
+        recenter_res_expts points) around the previous readout frequency, hanger-fit it, and
+        read out at the fitted f0; uses the dip minimum if the fit leaves the window
+      - 'tune_resonator' (bool): same, but with a kappa-wide scan and the dip minimum (no fit)
      optional table to update readout per bias
       - 'bias_table_V': 1D list/array of DC bias values (V)
       - 'f0_table_MHz': 1D list/array of fitted resonator f0 (MHz), same length as bias_table_V
+
+      # Analysis
+      - 'fit_model': 'quadratic' (default) or 'transmon'. The qubit frequency at each
+        bias is fit with a Lorentzian, then f(V) is fit with f = a*V^2 + b*V + c.
+        'transmon' additionally fits the transmon SQUID model in volts (E_C fixed).
+        update() saves the result: device.qubit.sweet_spot_dc, f_ge_max, and
+        hw.soc.dacs.flux.dc_quad_a/b/c (+ dc_transmon_* for the transmon fit).
     """
 
     def __init__(
@@ -62,6 +101,7 @@ class QubitSpecFlux(QickExperiment2DSimple):
         min_r2=None,
         max_err=None,
         live_plot=False,
+        bias_source=None,
     ):
         # Prefix like other classes
         ef = "ef_" if params.get("checkEF", False) else ""
@@ -95,14 +135,20 @@ class QubitSpecFlux(QickExperiment2DSimple):
             "dc_start": 0.0,
             "dc_stop":  0.50,
             "expts_dc":  41,
-            "bias_chan": 0,
             "dc_settle": 0.0,
             "dc_verify_print": False,
+            "ramp_step": 0.01,            # V: largest step when ramping to dc_start before the sweep
+            "ramp_delay": 0.05,           # s: wait after each ramp step
             "recenter_res": False,        # run ResSpec at each bias to recenter readout (fit-based)
             "recenter_res_span": 5,       # MHz span for the ResSpec sweep
             "recenter_res_expts": 100,    # number of points for ResSpec
             "tune_resonator": False,      # run ResSpec at each bias to recenter readout (argmin-based)
+            "fit_model": "quadratic",     # f(V) model: 'quadratic' or 'transmon' (also fits quadratic)
         }
+        # RF-board DC channel comes from the config unless given; raises if the qubit has
+        # no DC line. Not needed when another bias source is used.
+        if bias_source is None and "bias_chan" not in params:
+            dc_defaults["bias_chan"] = rfboard.dc_flux_ch(self.cfg, qi)
 
         # Merge defaults
         params_def = {**x_defaults, **inner_defaults, **dc_defaults}
@@ -135,17 +181,28 @@ class QubitSpecFlux(QickExperiment2DSimple):
         # Copy params back to outer cfg so both sides agree
         self.cfg.expt = {**self.expt.cfg.expt, **params}
 
+        # Record which source sets the bias, and its unit, with the data
+        self.bias_source = bias_source
+        if bias_source is not None:
+            self.cfg.expt["bias_source"] = bias_source.name
+            self.cfg.expt["bias_unit"] = bias_source.unit
+            self.cfg.expt["bias_label"] = bias_source.label
+        else:
+            self.cfg.expt["bias_source"] = f"rfboard ch {self.cfg.expt.bias_chan}"
+            self.cfg.expt["bias_unit"] = rfboard.RFBoardBias.unit
+            self.cfg.expt["bias_label"] = rfboard.RFBoardBias.label
+
         # Axis labels for plots
         self.ylabel = XLABEL
-        self.xlabel = DCYLABEL
+        self.xlabel = self.cfg.expt.bias_label
 
         if go:
-            self.run(progress=progress, display=display, analyze=False, min_r2=min_r2, max_err=max_err)
+            self.run(progress=progress, display=display, analyze=True, min_r2=min_r2, max_err=max_err)
 
     def acquire(self, progress=True):
         """
         Per-row:
-          - set dc → soc.rfb_set_bias(bias_chan, dc)
+          - set dc on the bias source (RF-board DC output, or the bias_source passed in)
           - optional settle + readback print
           - run inner 1D spectroscopy and stack results
         """
@@ -171,6 +228,18 @@ class QubitSpecFlux(QickExperiment2DSimple):
                     have_table = True
         f0_used_each_row = []  # record per-row readout used
 
+        # Bias source: the one passed in, else the RF-board DC output
+        soc = self.im[self.cfg.aliases.soc]
+        if self.bias_source is not None:
+            bias_src = self.bias_source
+        else:
+            bias_src = rfboard.RFBoardBias(soc, int(self.cfg.expt["bias_chan"]),
+                                           step=self.cfg.expt.ramp_step, delay=self.cfg.expt.ramp_delay)
+        unit = bias_src.unit
+
+        # Ramp gradually from wherever the line is to the first bias point
+        bias_src.ramp(float(dcpts[0]))
+
         # For each DC bias row
         for i in tqdm(yvals, disable=not progress):
             dc_val = float(dcpts[i])
@@ -178,36 +247,43 @@ class QubitSpecFlux(QickExperiment2DSimple):
             # 1) write into the inner experiment config
             self.expt.cfg.expt["dc"] = dc_val
 
-            # 2) set DC on hardware
-            soc = self.im[self.cfg.aliases.soc]
-            chan = int(self.cfg.expt["bias_chan"])
-            soc.rfb_set_bias(chan, dc_val)
+            # 2) set the bias (a Yoko source ramps to each point at its own speed)
+            bias_src.set(dc_val)
 
             # optional settle and readback
             if self.cfg.expt.dc_settle > 0:
                 time.sleep(self.cfg.expt.dc_settle)
-            readback = soc.rfb_get_bias(chan)
             if self.cfg.expt.dc_verify_print:
-                print(f"[DC Bias] ch {chan}: set {dc_val:.6f} V, read {readback:.6f} V")
+                print(f"[{bias_src.name}] set {dc_val:.6f} {unit}, read {bias_src.get():.6f} {unit}")
 
             # Recenter readout by running a quick ResSpec at this bias
             q = self.expt.cfg.expt["qubit"][0]
             if self.cfg.expt.recenter_res:
+                center = float(self.cfg.device.readout.frequency[q])
+                span = self.cfg.expt.recenter_res_span
                 res_params = {
-                    "center": self.cfg.device.readout.frequency[q],
-                    "span": self.cfg.expt.recenter_res_span,
+                    "center": center,
+                    "span": span,
                     "expts": self.cfg.expt.recenter_res_expts,
                     "qubit": [q],
                     "qubit_chan": self.cfg.expt["qubit_chan"],
                 }
                 res = ResSpec(self.cfg_dict, qi=q, go=False, params=res_params, check_params=False)
                 res.acquire(progress=False)
-                res.analyze(fit=True, hanger=True)
-                if res.data.get("freq_fit") is not None:
-                    f0_row = float(res.data["freq_fit"][0])
-                    self.expt.cfg.device.readout.frequency[q] = f0_row
-                    self.cfg.device.readout.frequency[q]      = f0_row
-                    f0_used_each_row.append(f0_row)
+                # Fitted f0 in the config frame (fit[0] has the LO offset removed); fall back
+                # to the dip minimum if the fit fails or lands outside the scanned window
+                try:
+                    res.analyze(fit=True, hanger=True)
+                    f0_row = float(res.data["fit"][0])
+                except Exception:
+                    f0_row = np.nan
+                if not (np.isfinite(f0_row) and abs(f0_row - center) <= span / 2):
+                    xr = np.asarray(res.data["xpts"])
+                    ar = np.asarray(res.data["amps"])
+                    f0_row = float(xr[1:-1][np.argmin(ar[1:-1])])
+                self.expt.cfg.device.readout.frequency[q] = f0_row
+                self.cfg.device.readout.frequency[q]      = f0_row
+                f0_used_each_row.append(f0_row)
             # Tune resonator using argmin of a quick ResSpec sweep
             elif self.cfg.expt.tune_resonator:
                 kappa = float(self.cfg.device.readout.kappa[q])
@@ -239,7 +315,7 @@ class QubitSpecFlux(QickExperiment2DSimple):
                 data_new = self.expt.acquire(progress=False)
             except RuntimeError as e:
                 # Readout loop error — retry once after tproc reset
-                print(f"[QubitSpecFlux] RuntimeError at bias {dc_val:.4f} V: {e}")
+                print(f"[QubitSpecFlux] RuntimeError at bias {dc_val:.4f} {unit}: {e}")
                 try:
                     soc.tproc.reset()
                     print("[QubitSpecFlux] tproc reset, retrying...")
@@ -294,6 +370,151 @@ class QubitSpecFlux(QickExperiment2DSimple):
         self.data = data
         return data
 
+    def analyze(self, data=None, fit=True, fit_model=None, Ec=None, **kwargs):
+        """
+        Fit the qubit frequency at each DC bias, then fit frequency vs bias.
+
+        Each bias column gets the same Lorentzian fit as QubitSpec; columns that fail
+        the r2 / fit-error thresholds, or whose center lands outside the scan window,
+        are dropped (NaN). f(V) is then fit with f = a*V^2 + b*V + c, whose vertex is
+        the DC sweet spot (only when a < 0). fit_model='transmon' also fits the
+        transmon SQUID model in the bias unit with E_C fixed, as in QubitSpecFastFlux.
+        V below stands for the bias in whatever unit the source uses (mA for a Yoko in
+        current mode).
+
+        Args:
+            data: Data dictionary (uses self.data if None)
+            fit: Whether to fit
+            fit_model: 'quadratic' or 'transmon' (default: cfg.expt.fit_model)
+            Ec: Charging energy in MHz for the transmon fit (default: from the
+                _model.yml config, else 200 MHz)
+
+        Returns:
+            Data dictionary with qubit_freq_list, freq_coeffs, dc_sweet_spot (bias unit),
+            f_ge_max (MHz) and transmon_params
+        """
+        if data is None:
+            data = self.data
+        if not fit:
+            return data
+        if fit_model is None:
+            fit_model = self.cfg.expt.fit_model
+
+        bias = np.asarray(data["xpts"], dtype=float)
+        freq = np.asarray(data["ypts"], dtype=float)
+        amps = data["amps_raw"] if "amps_raw" in data else data["amps"]
+
+        # Lorentzian fit per bias column, judged with the outer run()'s thresholds
+        self.expt.min_r2 = getattr(self, "min_r2", 0.1)
+        self.expt.max_err = getattr(self, "max_err", 1)
+        qubit_freq = np.full(len(bias), np.nan)
+        kappa = np.full(len(bias), np.nan)
+        r2 = np.full(len(bias), np.nan)
+        for j in range(len(bias)):
+            row = {
+                "xpts": freq,
+                "avgi": data["avgi"][:, j],
+                "avgq": data["avgq"][:, j],
+                "amps": amps[:, j],
+                "phases": data["phases"][:, j],
+            }
+            self.expt.data = row
+            self.expt.status = None
+            try:
+                self.expt.analyze(data=row, verbose=False)
+            except Exception:
+                continue
+            r2[j] = row["r2"]
+            f0 = row["best_fit"][2]
+            if self.expt.status and freq.min() <= f0 <= freq.max():
+                qubit_freq[j] = f0
+                kappa[j] = row["best_fit"][3]
+
+        data["qubit_freq_list"] = qubit_freq
+        data["kappa_list"] = kappa
+        data["r2_list"] = r2
+        mask = np.isfinite(qubit_freq)
+
+        # Quadratic f(V); its vertex is a maximum (sweet spot) only if a < 0
+        data["freq_coeffs"] = np.array([])
+        data["freq_fit"] = np.array([])
+        data["dc_sweet_spot"] = np.nan
+        data["f_ge_max"] = np.nan
+        if np.sum(mask) >= 3:
+            coeffs = np.polyfit(bias[mask], qubit_freq[mask], 2)
+            a, b, c = coeffs
+            data["freq_coeffs"] = coeffs
+            data["freq_fit"] = np.polyval(coeffs, bias)
+            if a < 0:
+                data["dc_sweet_spot"] = -b / (2 * a)
+                data["f_ge_max"] = c - b**2 / (4 * a)
+            else:
+                print("Quadratic f(V) curves upward; no sweet spot found in this range")
+        else:
+            print(f"Only {np.sum(mask)} bias points with a good qubit fit; skipping f(V) fit")
+
+        # Optional transmon SQUID model in volts: period/offset are V per flux quantum / V at sweet spot
+        data["transmon_params"] = np.array([])
+        data["transmon_fit"] = np.array([])
+        if fit_model == "transmon" and np.sum(mask) >= 5:
+            E_C = _get_E_C(self.config_file, self.cfg.expt.qubit[0], Ec)
+            pOpt, pCov, _ = fitter.fit_transmon_flux(bias[mask], qubit_freq[mask], E_C)
+            if np.isfinite(pCov).all():
+                data["transmon_params"] = np.array(pOpt)
+                data["transmon_fit"] = fitter.transmon_flux(bias, *pOpt)
+                data["dc_sweet_spot"] = pOpt[3]
+                data["f_ge_max"] = pOpt[0]
+
+        self.data = data
+        return data
+
+    def update(self, verbose=True):
+        """
+        Save the DC flux fit to the config.
+
+        Writes device.qubit.sweet_spot_dc and f_ge_max (MHz), the quadratic
+        coefficients hw.soc.dacs.flux.dc_quad_a/b/c (f = a*V^2 + b*V + c), and after a
+        transmon fit hw.soc.dacs.flux.dc_transmon_f_max/E_C/period/offset/d. The bias
+        values are in the source's unit (V for the RF board, mA or V for a Yoko), which
+        is recorded in hw.soc.dacs.flux.dc_bias_unit. Does not change the applied bias.
+        """
+        qi = self.cfg.expt.qubit[0]
+        data = self.data
+        if "freq_coeffs" not in data:
+            print("No DC fit found in data; run analyze() first.")
+            return
+        unit = self.cfg.expt.bias_unit
+        if verbose:
+            print(f"DC flux fit from {self.cfg.expt.bias_source}; bias values are in {unit}")
+
+        if len(data["freq_coeffs"]) == 3:
+            for key, val in zip(("dc_quad_a", "dc_quad_b", "dc_quad_c"), data["freq_coeffs"]):
+                config.update_config(
+                    self.config_file, "hw.soc.dacs.flux", key, float(val), qi, verbose=verbose,
+                )
+        if np.isfinite(data["dc_sweet_spot"]):
+            config.update_qubit(
+                self.config_file, "sweet_spot_dc", float(data["dc_sweet_spot"]), qi, verbose=verbose,
+            )
+            config.update_qubit(
+                self.config_file, "f_ge_max", float(data["f_ge_max"]), qi, verbose=verbose,
+            )
+        if len(data["transmon_params"]) > 0:
+            names = ("dc_transmon_f_max", "dc_transmon_E_C", "dc_transmon_period",
+                     "dc_transmon_offset", "dc_transmon_d")
+            for key, val in zip(names, data["transmon_params"]):
+                config.update_config(
+                    self.config_file, "hw.soc.dacs.flux", key, float(val), qi, verbose=verbose,
+                )
+
+        # Record the unit the fit is in (update_config only takes numbers)
+        cfg = config.load(self.config_file)
+        flux = cfg.hw.soc.dacs.flux
+        if not isinstance(flux.get("dc_bias_unit"), list):
+            flux["dc_bias_unit"] = [None] * len(flux["dc_ch"])
+        flux["dc_bias_unit"][qi] = unit
+        config.save(cfg, self.config_file)
+
     def display(self, data=None, fit=True, plot_amps=True, ax=None, **kwargs):
         import matplotlib.pyplot as plt
 
@@ -309,10 +530,32 @@ class QubitSpecFlux(QickExperiment2DSimple):
             plot_both=False,
             plot_amps=plot_amps,
             title=title,
-            xlabel=DCYLABEL,
+            xlabel=self.cfg.expt.bias_label,
             ylabel=XLABEL,
             **kwargs,
         )
+        bias_label = self.cfg.expt.bias_label
+        unit = self.cfg.expt.bias_unit
+
+        # Fitted qubit frequency vs DC bias with the f(V) models
+        if fit and "qubit_freq_list" in data:
+            bias = np.asarray(data["xpts"], dtype=float)
+            bias_dense = np.linspace(bias.min(), bias.max(), 200)
+            fig, ax_f = plt.subplots()
+            ax_f.plot(bias, data["qubit_freq_list"], "o", label="data")
+            if len(data["freq_coeffs"]) == 3:
+                ax_f.plot(bias_dense, np.polyval(data["freq_coeffs"], bias_dense), "-",
+                          label="quadratic fit")
+            if len(data["transmon_params"]) > 0:
+                ax_f.plot(bias_dense, fitter.transmon_flux(bias_dense, *data["transmon_params"]), "--",
+                          label="transmon fit")
+            if np.isfinite(data["dc_sweet_spot"]):
+                ax_f.axvline(data["dc_sweet_spot"], color="k", linestyle=":",
+                             label=f"sweet spot {data['dc_sweet_spot']:.4f} {unit}")
+            ax_f.set_xlabel(bias_label)
+            ax_f.set_ylabel(XLABEL)
+            ax_f.legend()
+            self.save_fig(fig, suffix="_qfreq_vs_dc")
 
         # Resonator frequency vs DC bias (tune_resonator / recenter_res mode)
         f0_used = data.get("f0_used_MHz") if data is not None else getattr(self, "data", {}).get("f0_used_MHz")
@@ -322,9 +565,20 @@ class QubitSpecFlux(QickExperiment2DSimple):
                 n = min(len(f0_used), len(dc_pts))
                 fig, ax_r = plt.subplots()
                 ax_r.plot(dc_pts[:n], f0_used[:n], "o-")
-                ax_r.set_xlabel(DCYLABEL)
+                ax_r.set_xlabel(bias_label)
                 ax_r.set_ylabel("Resonator Frequency (MHz)")
                 self.save_fig(fig, suffix="_res_freq_vs_dc")
+
+
+# Plot text (name, unit) for common QubitSpecFluxSweep sweep_var values
+SWEEP_VAR_TEXT = {
+    "flux_gain": ("Flux Gain", ""),
+    "flux_lead_time": ("Flux Lead Time", "µs"),
+    "flux_trail_time": ("Flux Trail Time", "µs"),
+    "flux_readout_wait": ("Flux Readout Wait", "µs"),
+    "length": ("Pulse Length", "µs"),
+    "gain": ("Drive Gain", ""),
+}
 
 
 class QubitSpecFluxSweep(QickFluxSweep):
@@ -731,7 +985,12 @@ class QubitSpecFluxSweep(QickFluxSweep):
         sweep_pts = data["sweep_pts"]
         qubit_freq_list = data["qubit_freq_list"]
         qi = self.cfg.expt["qubit"][0]
+        # Plot text for the swept parameter; the default sweep_label is its key name
+        sweep_name, sweep_unit = SWEEP_VAR_TEXT.get(
+            self._sweep_var, (self._sweep_var.replace("_", " ").capitalize(), ""))
         sweep_label = self._sweep_label
+        if sweep_label == self._sweep_var:
+            sweep_label = f"{sweep_name} ({sweep_unit})" if sweep_unit else sweep_name
         outliers = data.get("outlier_mask", np.zeros(len(sweep_pts), dtype=bool))
         show = ~outliers
 
@@ -804,7 +1063,7 @@ class QubitSpecFluxSweep(QickFluxSweep):
                     xpts = np.asarray(xpts)
                     signal = np.asarray(signal)
                     ax.plot(xpts[1:-1], signal[1:-1] + i * offset_scale,
-                            label=f"{self._sweep_var}={sweep_pts[i]:.3f}")
+                            label=f"{sweep_name}: {sweep_pts[i]:.3f} {sweep_unit}".rstrip())
 
                 ax.set_xlabel("Qubit Frequency (MHz)")
                 ax.set_ylabel("Signal (offset)")
@@ -847,16 +1106,16 @@ class QubitSpecFluxSweep(QickFluxSweep):
                     amps_data = data.get("amps")
                     phases_data = data.get("phases")
                     if amps_data is not None:
-                        _color_plot(_interp_grid(amps_data), "Amplitude (ADC Units)", "_colorplot_amps")
+                        _color_plot(_interp_grid(amps_data), "Amplitude (ADC units)", "_colorplot_amps")
                     if phases_data is not None:
                         _color_plot(_interp_grid(phases_data), "Phase (rad)", "_colorplot_phases")
                 else:
                     avgi_all = data.get("avgi")
                     avgq_all = data.get("avgq")
                     if avgi_all is not None:
-                        _color_plot(_interp_grid(avgi_all), "I (ADC Units)", "_colorplot")
+                        _color_plot(_interp_grid(avgi_all), "I (ADC units)", "_colorplot")
                     if avgq_all is not None:
-                        _color_plot(_interp_grid(avgq_all), "Q (ADC Units)", "_colorplot_q")
+                        _color_plot(_interp_grid(avgq_all), "Q (ADC units)", "_colorplot_q")
 
         self.save_config()
 
@@ -1011,19 +1270,7 @@ class QubitSpecFastFlux(QubitSpecFluxSweep):
         data["transmon_params"] = np.array([])
         data["transmon_fit"] = np.array([])
         if fit_model == "transmon" and np.sum(mask) >= 5:
-            qi = self.cfg.expt["qubit"][0]
-            cfg_qubit = self.cfg.device.qubit
-            if Ec is None:
-                E_C = 200.0
-                try:
-                    model_path = self.config_file[0:-4] + "_model.yml"
-                    model_cfg = config.load(model_path)
-                    if hasattr(model_cfg, "Ec") and model_cfg.Ec[qi] is not None:
-                        E_C = model_cfg.Ec[qi] * 1000  # GHz -> MHz
-                except (FileNotFoundError, OSError):
-                    pass
-            else:
-                E_C = float(Ec)
+            E_C = _get_E_C(self.config_file, self.cfg.expt["qubit"][0], Ec)
             pOpt, pCov, _ = fitter.fit_transmon_flux(
                 gain_pts[mask], qubit_freq_list[mask], E_C,
             )
@@ -1082,11 +1329,11 @@ class QubitSpecFastFlux(QubitSpecFluxSweep):
                     xpts = np.asarray(xpts)
                     signal = np.asarray(signal)
                     ax.plot(xpts[1:-1], signal[1:-1] + i * offset_scale,
-                            label=f"gain={gain_pts[i]:.3f}")
+                            label=f"Flux Gain: {gain_pts[i]:.3f}")
 
                 ax.set_xlabel("Qubit Frequency (MHz)")
                 ax.set_ylabel("Signal (offset)")
-                ax.set_title(f"Qubit Spec vs Flux Gain Q{qi} (waterfall)")
+                ax.set_title(f"Qubit Spectroscopy vs Flux Gain Q{qi} (waterfall)")
                 if len(gain_pts) <= 20:
                     ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=7)
                 self.save_fig(fig, suffix="_waterfall")
@@ -1124,16 +1371,16 @@ class QubitSpecFastFlux(QubitSpecFluxSweep):
                     amps_all2 = data.get("amps")
                     phases_all = data.get("phases")
                     if amps_all2 is not None:
-                        _color_plot(_interp_grid(amps_all2), "Amplitude (ADC Units)", "_colorplot_amps")
+                        _color_plot(_interp_grid(amps_all2), "Amplitude (ADC units)", "_colorplot_amps")
                     if phases_all is not None:
                         _color_plot(_interp_grid(phases_all), "Phase (rad)", "_colorplot_phases")
                 else:
                     avgi_all = data.get("avgi")
                     avgq_all = data.get("avgq")
                     if avgi_all is not None:
-                        _color_plot(_interp_grid(avgi_all), "I (ADC Units)", "_colorplot")
+                        _color_plot(_interp_grid(avgi_all), "I (ADC units)", "_colorplot")
                     if avgq_all is not None:
-                        _color_plot(_interp_grid(avgq_all), "Q (ADC Units)", "_colorplot_q")
+                        _color_plot(_interp_grid(avgq_all), "Q (ADC units)", "_colorplot_q")
 
         self.save_config()
 

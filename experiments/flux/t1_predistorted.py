@@ -18,7 +18,7 @@ import numpy as np
 from tqdm import tqdm
 
 from ...exp_handling.datamanagement import AttrDict
-from ...helpers import config
+from ...helpers import config, rfboard
 from ..general.qick_experiment import QickExperiment, DataProcessor, get_current_time_string
 from ..general.qick_program import QickProgram
 from ...analysis.flux_filter import make_full_predistorted_step, make_slow_ramp
@@ -188,7 +188,7 @@ class T1Predist(QickExperiment):
             "qubit_chan": self.cfg.hw.soc.adcs.readout.ch[qi],
             # Flux defaults
             "flux": True,
-            "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+            "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
             "flux_gain": self.cfg.device.qubit.sweet_spot_ac[qi],
             "flux_readout_wait": 0.1,
             "flux_negative_reset": False,
@@ -373,11 +373,11 @@ class T1Predist(QickExperiment):
         )
         if converter is not None:
             freq = converter.gain_to_freq(flux_gain)
-            title += f", Freq {freq:.3f} MHz"
+            title += f", {freq:.3f} MHz"
         title += ", predistorted)"
 
         caption_params = [
-            {"index": 2, "format": "$T_1$ fit: {val:.3} $\\pm$ {err:.2} $\\mu$s"},
+            {"index": 2, "format": "$T_1$ fit: {val:.3g} $\\pm$ {err:.2g} $\\mu$s"},
         ]
 
         super().display(
@@ -457,9 +457,9 @@ class T1Predist(QickExperiment):
         axes[1].axhline(e.flux_gain, color="gray", ls=":", lw=0.8)
         axes[1].set_xlabel("Time (µs)")
         axes[1].set_ylabel("DAC output")
-        info = (f"gain_scale={env['gain_scale']:.3f}, "
-                f"QICK gain={e.flux_gain * env['gain_scale']:.4f}, "
-                f"wait_time={wait_time:.2f} µs")
+        info = (f"Gain scale: {env['gain_scale']:.3f}, "
+                f"QICK gain: {e.flux_gain * env['gain_scale']:.4f}, "
+                f"wait time: {wait_time:.2f} µs")
         axes[1].text(0.98, 0.02, info, transform=axes[1].transAxes,
                      ha="right", va="bottom", fontsize=8)
 

@@ -28,6 +28,14 @@ whole sweep, with no change to the pulse program.
 The bit survives ``load_bin_program`` (``load_mem`` only masks the low 6 bits
 with ``&= ~63``), but ``single_read``/``single_write`` assign ``tproc_cfg``
 outright and would clear it, so it is re-checked before every acquisition.
+
+Caveat (bf1_soc, L004_Quad1, 2026-10-11): with the bit confirmed set
+(tproc_cfg = 0x800), CPMG at num_pi >= 1000 still lost every pulse past the
+FIFO depth -- the final pi/2 was dropped and the readout saw the qubit on the
+equator, while num_pi <= 500 was fine. The readout pulse (other port) was not
+affected, which is why it looked different from the S127 symptom. Do not rely
+on this bit alone: programs that queue more than ~500 pulses must throttle
+the core, as ``T2ProgramASM`` does with ``wait(0)`` after each pulse.
 """
 
 # tproc_cfg is register index 1; the exposed read/write take byte offsets.

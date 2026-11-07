@@ -60,9 +60,10 @@ def ham(cfg_path):
         config.update_config(model_name, None, 'Ec', en[1], index=i, verbose=False, sig=4)
         config.update_config(model_name, None, 'ratio', en[0]/en[1], index=i, verbose=False, sig=4)
 
-        # Calculate g from chi using counter-rotating term
-        gX = gX_CR(auto_cfg.device.qubit.f_ge[i], auto_cfg.device.readout.frequency[i], 
-                   auto_cfg.device.readout.chi[i], alpha)
+        # Calculate g from chi using counter-rotating term (gX_CR takes the detuning and sum, not f_ge and f_r)
+        Delta = auto_cfg.device.qubit.f_ge[i] - auto_cfg.device.readout.frequency[i]
+        Sum = auto_cfg.device.qubit.f_ge[i] + auto_cfg.device.readout.frequency[i]
+        gX = gX_CR(Delta, Sum, auto_cfg.device.readout.chi[i], alpha)
         config.update_config(model_name, None, 'g_chi', gX, index=i, verbose=False, sig=4)
 
         #nreadout = auto_cfg.device.readout.gain[i]**2*auto_cfg.device.readout.nstark[i]

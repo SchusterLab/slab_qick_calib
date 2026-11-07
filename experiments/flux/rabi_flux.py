@@ -23,9 +23,11 @@ from ..general.qick_experiment import (
 from ..general.qick_program import QickProgram
 
 from ...exp_handling.datamanagement import AttrDict
-from ...helpers import config
+from ...helpers import config, rfboard
 FITTER_FUNC = fitter.fitsin
 FIT_FUNC = fitter.sinfunc
+# Title text for the pulse parameter held fixed during a Rabi sweep
+PULSE_PARAM_TEXT = {"sigma": r"$\sigma$ {:.3g} µs", "length": "length {:.3g} µs", "gain": "gain {:.3g}"}
 # ====================================================== #
 
 
@@ -188,7 +190,7 @@ class RabiFluxExperiment(QickExperiment):
             "loop": False,
             "temp": 40,
             # Flux parameters
-            "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+            "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
             "flux_gain": self.cfg.device.qubit.sweet_spot_ac[qi],
             "flux_settle": 0.05,
         }
@@ -418,7 +420,8 @@ class RabiFluxExperiment(QickExperiment):
             data = self.data
 
         title, xlabel = self._get_plot_labels()
-        caption_params = [{"index": "pi_length", "format": "$\pi$ length: {val:.3f}"}]
+        pi_text = r"$\pi$ gain: {val:.3f}" if self.cfg.expt.sweep == "amp" else r"$\pi$ length: {val:.3f} µs"
+        caption_params = [{"index": "pi_length", "format": pi_text}]
 
         super().display(
             data=data,
@@ -443,11 +446,11 @@ class RabiFluxExperiment(QickExperiment):
             param_name = "sigma"
         else:
             title = "Length"
-            xlabel = "Pulse Length ($\mu$s)"
+            xlabel = r"Pulse Length ($\mu$s)"
             param_name = "gain"
 
         param_value = self.cfg.expt[param_name]
-        title += f" Rabi Flux Q{q} (Pulse {param_name} {param_value}"
+        title += f" Rabi Flux Q{q} (Pulse {PULSE_PARAM_TEXT[param_name].format(param_value)}"
 
         if self.cfg.expt.checkEF:
             title += ", EF)"
@@ -583,7 +586,7 @@ class RabiFluxChevronExperiment(QickExperiment2DSimple):
 
         self.title = (
             f"Rabi Flux Chevron Q{self.cfg.expt.qubit[0]} "
-            f"(Pulse {param} {self.cfg.expt[param]})"
+            f"(Pulse {PULSE_PARAM_TEXT[param].format(self.cfg.expt[param])})"
         )
         self.ylabel = "Frequency (MHz)"
 

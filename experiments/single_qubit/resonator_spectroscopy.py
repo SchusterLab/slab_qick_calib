@@ -40,7 +40,7 @@ from ..general.qick_experiment import (
 from ..general.qick_program import QickProgram
 
 from ...analysis import fitting as fitter
-from ...helpers import config
+from ...helpers import config, rfboard
 
 
 def generate_filename(experiment_type, qubit_idx, style=None, state=None, extra=None):
@@ -305,7 +305,7 @@ class ResSpec(QickExperiment):
         }
         if params.get("flux", False):
             flux_params = {
-            "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+            "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
             "flux_gain": self.cfg.device.qubit.sweet_spot_ac[qi],
             "flux_settle": 0.05}
             params_def = {**params_def, **flux_params}
@@ -572,7 +572,7 @@ class ResSpec(QickExperiment):
 
         # Set up plot title
         qubit = self.cfg.expt.qubit[0]
-        title = f"Resonator Spectroscopy Q{qubit}, Gain {self.cfg.expt.gain}"
+        title = f"Resonator Spectroscopy Q{qubit}, Gain {self.cfg.expt.gain:.4g}"
 
         # Create figure if needed
         if ax is None:
@@ -582,7 +582,7 @@ class ResSpec(QickExperiment):
             ax[0].set_title(title)
 
         # Plot amplitude data
-        ax[0].set_ylabel("Amps (ADC units)")
+        ax[0].set_ylabel("Amplitude (ADC units)")
         ax[0].plot(data["freq"][1:-1], data["amps"][1:-1], ".-")
         ax[0].set_xlim(data["freq"][1], data["freq"][-1])
         
@@ -590,7 +590,7 @@ class ResSpec(QickExperiment):
         if fit:
             if hanger:
                 # Create label with fit parameters
-                label = f"$\kappa$: {data['kappa']:.2f} MHz"
+                label = rf"$\kappa$: {data['kappa']:.2f} MHz"
                 label += f" \n$f$: {data['fit'][0]:.2f} MHz"
                     
             # Plot fit curve
@@ -795,7 +795,7 @@ class ResSpecPower(QickExperiment2DSimple):
             data["ypts"] = data["gain_pts"]
 
         self.xlabel = XLABEL
-        self.ylabel = "Resonator Gain (DAC level)"
+        self.ylabel = "Resonator Gain (DAC units)"
         return self
 
     def acquire(self, progress=False):
@@ -841,7 +841,7 @@ class ResSpecPower(QickExperiment2DSimple):
 
         # Acquire data
         self.xlabel= XLABEL
-        self.ylabel = "Resonator Gain (DAC level)"
+        self.ylabel = "Resonator Gain (DAC units)"
         super().acquire(y_sweep, progress=progress)
 
         return self.data
@@ -1008,7 +1008,7 @@ class ResSpecPower(QickExperiment2DSimple):
             fig3, ax3 = plt.subplots(1, 1, figsize=(10, 8))
             colors = plt.cm.viridis(np.linspace(1, 0, phases_corrected.shape[0]))
             for i in range(phases_corrected.shape[0] - 1, -1, -1):
-                plt.plot(freqs, phases_corrected[i, :], label=f'Gain={gains[i]:.4f}',
+                plt.plot(freqs, phases_corrected[i, :], label=f'Gain: {gains[i]:.4f}',
                          color=colors[i], alpha=0.7)
             plt.xlabel(self.xlabel)
             plt.ylabel('Phase (radians)')
@@ -1489,7 +1489,7 @@ class ResSpecTime(QickExperiment2DSimple):
                     mask &= np.asarray(data.get("fit_ok", np.isfinite(trace)))
                 if np.any(mask):
                     ax.plot(t[mask], trace[mask], "r.-", lw=1, ms=3, zorder=5,
-                            label="Fitted $f_0$" if track == "fit" else "Amplitude min")
+                            label="Fitted $f_0$" if track == "fit" else "Amplitude minimum")
                     ax.legend()
 
         ax.tick_params(top=True, bottom=True, right=True)
@@ -1545,18 +1545,29 @@ class ResSpecFlux(QickExperiment2DSimple):
     """
     2D resonator spectroscopy: readout frequency (X) × DC bias (Y).
 
-    For each DC bias setpoint (set on the SoC DC output), run a 1D resonator
-    spectroscopic sweep (ResSpec) and stack the rows into a 2D map.
+    For each DC bias setpoint, run a 1D resonator spectroscopic sweep (ResSpec)
+    and stack the rows into a 2D map.
+
+    The bias comes from the RF-board DC output by default. Pass ``bias_source`` to
+    use another source, e.g. ``helpers.yoko.YokoBias(yoko)`` for a Yokogawa current
+    source; dc_start/dc_stop are then in that source's unit (mA for the Yoko). A
+    bias source has ``get()``, ``set(value)`` (each sweep point), ``ramp(value)``
+    (before the sweep), and ``unit``, ``label``, ``name`` attributes.
 
     Params (merge with ResSpec defaults):
       # Inner 1D (ResSpec) keys: span, expts, reps, gain, length, etc.
       # Outer DC sweep:
-      - 'dc_start' (V): start of DC sweep
-      - 'dc_stop'  (V): end of DC sweep
+      - 'dc_start': start of DC sweep (V on the RF board, the source's unit otherwise)
+      - 'dc_stop': end of DC sweep
       - 'expts_dc' (# rows)
-      - 'bias_chan' (int): SoC DC channel index
+      - 'bias_chan' (int): RF-board DC channel (default: hw.soc.dacs.flux.dc_ch[qi]);
+        not used with bias_source
       - 'dc_settle' (s): time.sleep after setting bias (optional)
       - 'dc_verify_print' (bool): print set/readback line per row (optional)
+      - 'ramp_step' (V), 'ramp_delay' (s): RF board only; before the sweep, the bias is
+        ramped from its current value to dc_start in steps of at most ramp_step, waiting
+        ramp_delay after each (a bias_source ramps with its own settings)
+      - 'auto_analyze' (bool): fit each row (hanger) and overlay f0(bias) on the map
     """
 
     def __init__(
@@ -1571,6 +1582,7 @@ class ResSpecFlux(QickExperiment2DSimple):
         style="fine",
         display=True,
         check_params=True,
+        bias_source=None,
     ):
         # File prefix
         if not prefix:
@@ -1597,14 +1609,19 @@ class ResSpecFlux(QickExperiment2DSimple):
             inner_defaults.update({"center": self.cfg.device.readout.frequency[qi], "span": 15, "expts": 300})
 
         dc_defaults = {
-            "start_dc": 0.0,
-            "stop_dc":  0.40,
+            "dc_start": 0.0,
+            "dc_stop":  0.40,
             "expts_dc":  41,
-            "bias_chan": self.cfg.hw.soc.dacs.flux.dc_ch[qi],
             "dc_settle": 0.0,
             "dc_verify_print": False,
+            "ramp_step": 0.01,     # V: largest step when ramping to dc_start before the sweep
+            "ramp_delay": 0.05,    # s: wait after each ramp step
             "auto_analyze": True,
         }
+        # RF-board DC channel comes from the config unless given; raises if the qubit has
+        # no DC line. Not needed when another bias source is used.
+        if bias_source is None and "bias_chan" not in params:
+            dc_defaults["bias_chan"] = rfboard.dc_flux_ch(self.cfg, qi)
 
         # Merge user params
         p = {**inner_defaults, **dc_defaults, **params}
@@ -1619,13 +1636,23 @@ class ResSpecFlux(QickExperiment2DSimple):
         # keep outer config synced with inner
         self.cfg.expt = {**self.expt.cfg.expt, **p}
 
+        # Record which source sets the bias, and its unit, with the data
+        self.bias_source = bias_source
+        if bias_source is not None:
+            self.cfg.expt["bias_source"] = bias_source.name
+            self.cfg.expt["bias_unit"] = bias_source.unit
+            self.cfg.expt["bias_label"] = bias_source.label
+        else:
+            self.cfg.expt["bias_source"] = f"rfboard ch {self.cfg.expt.bias_chan}"
+            self.cfg.expt["bias_unit"] = rfboard.RFBoardBias.unit
+            self.cfg.expt["bias_label"] = rfboard.RFBoardBias.label
+
         # axis labels
         self.xlabel = XLABEL
-        self.ylabel = "DC Bias (V)"
+        self.ylabel = self.cfg.expt.bias_label
 
         if go:
-            # no fitting in the sweep (you can call analyze later on a slice)
-            self.run(progress=progress, analyze=False, display=display, save=True)
+            self.run(progress=progress, analyze=self.cfg.expt.auto_analyze, display=display, save=True)
 
     def acquire(self, progress=False):
         import time
@@ -1642,20 +1669,25 @@ class ResSpecFlux(QickExperiment2DSimple):
         data["time"] = []
         yvals = np.arange(len(dcpts))
 
-        # Instrument alias (SoC) used to set the bias
-        soc = self.im[self.cfg.aliases.soc]
-        chan = int(self.cfg.expt["bias_chan"])
+        # Bias source: the one passed in, else the RF-board DC output
+        if self.bias_source is not None:
+            bias = self.bias_source
+        else:
+            bias = rfboard.RFBoardBias(self.im[self.cfg.aliases.soc], int(self.cfg.expt["bias_chan"]),
+                                       step=self.cfg.expt.ramp_step, delay=self.cfg.expt.ramp_delay)
+
+        # Ramp gradually from wherever the bias is to the first point
+        bias.ramp(float(dcpts[0]))
 
         for i in tqdm(yvals, disable=not progress):
             dc_val = float(dcpts[i])
 
             # 1) set DC bias
-            soc.rfb_set_bias(chan, dc_val)
+            bias.set(dc_val)
             if self.cfg.expt.dc_settle > 0:
                 time.sleep(self.cfg.expt.dc_settle)
-            rb = soc.rfb_get_bias(chan)
             if self.cfg.expt.dc_verify_print:
-                print(f"[DC Bias] ch {chan}: set {dc_val:.6f} V, read {rb:.6f} V")
+                print(f"[{bias.name}] set {dc_val:.6f} {bias.unit}, read {bias.get():.6f} {bias.unit}")
 
             # 2) update inner expt’s cfg (record the dc in metadata)
             self.expt.cfg.expt["dc"] = dc_val
@@ -1687,11 +1719,6 @@ class ResSpecFlux(QickExperiment2DSimple):
         # stack 2D arrays properly for standard fields
         # (most fields already come as arrays per-row from ResSpec)
         self.data = data
-
-         # Automatically analyze after collecting all rows
-        if self.cfg.expt.auto_analyze:
-            self.analyze(fit=True, hanger=True, verbose=False)
-
         return data
 
     def analyze(self, data=None, fit=True, hanger=True, prom=20, verbose=False, **kwargs):
@@ -1795,7 +1822,7 @@ class ResSpecFlux(QickExperiment2DSimple):
         pcm = ax.pcolormesh(x, y, A, shading="auto", cmap="viridis", rasterized=True)
         cb = plt.colorbar(pcm, ax=ax, label="Amplitude (ADC units)")
         ax.set_xlabel("Readout Frequency (MHz)")
-        ax.set_ylabel("DC Bias (V)")
+        ax.set_ylabel(self.cfg.expt.bias_label)
 
         # ---- Overlay fitted f0(bias) if present ----
         if fit and ("f0" in d):

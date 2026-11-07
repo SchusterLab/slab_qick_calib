@@ -100,6 +100,7 @@ Measures dephasing time using Ramsey, Echo, or CPMG protocols.
 - **`t2r_adjust`** (array): Best frequency adjustment values [MHz]
 - **`f_err`** (float): Frequency error (smallest correction needed) [MHz]
 - **`new_freq`** (float): Corrected qubit frequency [MHz]
+- **`fringe_pts_per_period`** (float): Wait points per period of `ramsey_freq` (inf if not checked). A Ramsey's fit status is failed below 4, where the fringe can alias
 
 **For Two-Frequency Fits:**
 - **`f_adjust_ramsey_amps2`** (array): Second frequency corrections from amplitude fit

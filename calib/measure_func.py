@@ -118,7 +118,7 @@ def check_chi(cfg_dict, qi=0, span=7, df=-0.5, expts=301, plot=False, check_f=Fa
     ax[0].plot(xpts_res, rspec.data["amps"], label="No Pulse")
     ax[0].plot(xpts_chi, chi.data["amps"], label=f"e Pulse")
 
-    cap = f"$\chi=${chi_val:0.2f} MHz"
+    cap = rf"$\chi=${chi_val:0.2f} MHz"
     ax[0].text(
         0.04,
         0.35,
@@ -252,15 +252,15 @@ def measure_temp(cfg_dict, qi, temp=40, expts=32, chan=None, bf_client=None, no_
         rabief.data["xpts"],
         rabief.data[chan] - np.min(rabief.data[chan]),
         "o-",
-        label="ge Pulse",
+        label="g-e Pulse",
     )
-    ax.set_ylabel("ge Pulse")
+    ax.set_ylabel("g-e Pulse")
     axt = plt.twinx()
     axt.plot(
         rabief_nopulse.data["xpts"],
         rabief_nopulse.data[chan] - np.min(rabief_nopulse.data[chan]),
         "o-",
-        label="No ge Pulse",
+        label="No g-e Pulse",
         color=colors[1],
     )
     axt.tick_params(axis="y", colors=colors[1])
@@ -268,10 +268,10 @@ def measure_temp(cfg_dict, qi, temp=40, expts=32, chan=None, bf_client=None, no_
     ax.yaxis.label.set_color(colors[0])
     axt.yaxis.label.set_color(colors[1])
     if sweep == "length":
-        axt.set_xlabel("Pulse Length ($\mu$s)")
+        axt.set_xlabel(r"Pulse Length ($\mu$s)")
     else:
         axt.set_xlabel("Gain (DAC units)")
-    axt.set_ylabel("No ge Pulse")
+    axt.set_ylabel("No g-e Pulse")
 
     # Add MXC temperature to title if available
     if np.isnan(mxc_temp):

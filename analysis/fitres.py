@@ -527,9 +527,9 @@ def sweep_fit(f, z, nsig=3, fwindow=5e-4, pdf_rewrite=False, additions=[], filen
         axarr[0].set_title('Transmission with Resonance Identification')
         axarr[0].set_ylabel("|$S_{21}$| [dB]")
         axarr[1].plot(f, mfz/bstd)
-        axarr[1].set_ylabel("|filtered z| [#std]")
+        axarr[1].set_ylabel("|Filtered $S_{21}$| [σ]")
         axarr[1].set_xlabel("Frequency [GHz]")
-        axarr[1].axhline(y=nsig, color="red", label="nsig = "+str(nsig))
+        axarr[1].axhline(y=nsig, color="red", label=f"Threshold: {nsig}σ")
         axarr[1].axhline(y=gamma/bstd, color="green")
         axarr[1].axvline(x=start_f, color="gray")
         axarr[1].axvline(x=stop_f, color="gray")
@@ -616,15 +616,15 @@ def sweep_fit(f, z, nsig=3, fwindow=5e-4, pdf_rewrite=False, additions=[], filen
             plt.plot(fit_down.real, fit_down.imag,  label='Fit 0.95Q')
             plt.plot(fit.real, fit.imag,  label='Fit 1.00Q', color='red')
             plt.plot(fit_up.real, fit_up.imag, label='Fit 1.05Q')
-            plt.plot(zrfit.real, zrfit.imag, '*', markersize=10, color='red',  label='Fr')
+            plt.plot(zrfit.real, zrfit.imag, '*', markersize=10, color='red',  label='$f_{r}$')
             plt.xlabel("$S_{21}$ real")
             plt.xticks([min(z_curr.real),max(z_curr.real)])
             plt.ylabel("$S_{21}$ imaginary",labelpad=-40)
             plt.yticks([min(z_curr.imag),max(z_curr.imag)])
 
-            fitwords = "$f_{r}$ = " + str(fr_list[i]) + "\n" + "$Q_{r}$ = " + str(Qr_list[i]) + "\n" + "$Q_{c}$ = " + str(Qc_list[i]) + "\n" + "$Q_{i}$ = " + str(Qi_list[i]) + "\n" + "$\phi_{0}$ = " + str(phi_list[i]) + "\n" + "$a$ = " + str(a_list[i]) + "\n" + r"$\tau$ = " + str(tau_list[i]) + "\n" + r"$R_Q$ = " + str(R_Q_list[i]) + "\n"
+            fitwords = "$f_{r}$ = " + f"{fr_list[i]:.6f} GHz" + "\n" + "$Q_{r}$ = " + f"{Qr_list[i]:.0f}" + "\n" + "$Q_{c}$ = " + f"{Qc_list[i]:.0f}" + "\n" + "$Q_{i}$ = " + f"{Qi_list[i]:.0f}" + "\n" + r"$\phi_{0}$ = " + f"{phi_list[i]:.3f} rad" + "\n" + "$a$ = " + f"{a_list[i]:.4g}" + "\n" + r"$\tau$ = " + f"{tau_list[i]:.4g} ns" + "\n" + r"$R_Q$ = " + f"{R_Q_list[i]:.0f}" + "\n"
             plt.figtext(0.55, 0.085, fitwords)
-            plt.figtext(0.5, 0.26, r"$S_{21}(f)=ae^{-2\pi j(f-fr)\tau}\left [ 1-\frac{\frac{Q_{r}}{|\widehat{Q}_{c}|}e^{j\phi_{0}}}{1+2jQ_{r}(\frac{f-f_{r}}{f_{r}})} \right ]$", fontsize=20)
+            plt.figtext(0.5, 0.26, r"$S_{21}(f)=ae^{-2\pi j(f-f_{r})\tau}\left [ 1-\frac{\frac{Q_{r}}{|\widehat{Q}_{c}|}e^{j\phi_{0}}}{1+2jQ_{r}(\frac{f-f_{r}}{f_{r}})} \right ]$", fontsize=20)
 
             plt.subplot(2,2,3)
             plt.gca().set_aspect('equal', adjustable='box')

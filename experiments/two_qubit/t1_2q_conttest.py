@@ -311,7 +311,7 @@ class T1Cont2QExperiment(QickExperiment2Q):
                     label="Ground State",
                     density=True,
                 )
-                axes_hist[q].set_xlabel("I [ADC units]")
+                axes_hist[q].set_xlabel("I (ADC units)")
                 axes_hist[q].set_ylabel("Probability")
                 axes_hist[q].set_title(f"Q{self.cfg.expt.qubit[q]}")
                 axes_hist[q].legend()
@@ -347,8 +347,8 @@ class T1Cont2QExperiment(QickExperiment2Q):
                     data[f"avgq_t1_{q}"][i], "r.", markersize=m, alpha=alpha
                 )
 
-            axes_raw[q, 0].set_ylabel(f"I (ADC) Q{self.cfg.expt.qubit[q]}")
-            axes_raw[q, 1].set_ylabel(f"Q (ADC) Q{self.cfg.expt.qubit[q]}")
+            axes_raw[q, 0].set_ylabel(f"Q{self.cfg.expt.qubit[q]} I (ADC units)")
+            axes_raw[q, 1].set_ylabel(f"Q{self.cfg.expt.qubit[q]} Q (ADC units)")
 
         # Processed data plots for each qubit
         t1_data_both = []
@@ -410,9 +410,9 @@ class T1Cont2QExperiment(QickExperiment2Q):
                 np.exp(-1), color="r", linestyle="--", label="$e^{-1}$"
             )
 
-            axes_proc[0].set_ylabel("I (ADC), $T=T_1$")
-            axes_proc[1].set_ylabel("I (ADC), $g$ state")
-            axes_proc[2].set_ylabel("I (ADC), $e$ state")
+            axes_proc[0].set_ylabel("I (ADC units), $T=T_1$")
+            axes_proc[1].set_ylabel("I (ADC units), $g$ state")
+            axes_proc[2].set_ylabel("I (ADC units), $e$ state")
             axes_proc[3].set_ylabel("$(v_{t1}-v_g)/(v_e-v_g)$")
             axes_proc[3].set_xlabel("Time (s)")
 
@@ -423,7 +423,7 @@ class T1Cont2QExperiment(QickExperiment2Q):
             t1m = -1 / np.log(pt1)
             ax_t1.plot(times, t1m, "k.-", linewidth=0.1, markersize=m, label="T1 Data")
             ax_t1.set_xlabel("Time (s)")
-            ax_t1.set_ylabel("$T_1/\tau$")
+            ax_t1.set_ylabel(r"$T_1/\tau$")
             ax_t1.set_title(f"Q{self.cfg.expt.qubit[q]} T1 Time Evolution")
 
             # Combined plot with twin axes
@@ -521,7 +521,7 @@ class T1Cont2QExperiment(QickExperiment2Q):
             )
             ax_comb_raw.legend()
             ax_comb_raw.set_title(f"Raw T1 Data Q{self.cfg.expt.qubit[q]}")
-            ax_comb_raw.set_xlabel("npts")
+            ax_comb_raw.set_xlabel("Measurement number")
             date_time = datetime.now().strftime("%Y%m%d%H%M")
             t1_data_both.append(t1_data)
             if savefig:

@@ -20,7 +20,7 @@ from ...exp_handling.datamanagement import AttrDict
 from ..general.qick_experiment import QickExperiment
 from ..general.qick_program import QickProgram
 
-from ...helpers import config
+from ...helpers import config, rfboard
 from ...calib import readout_helpers as helpers
 
 # Standard colors for plotting
@@ -176,7 +176,7 @@ class HistogramFluxExperiment(QickExperiment):
             calibrate=False,
             final_delay=self.cfg.device.readout.readout_length[qi],
             # Flux parameters
-            flux_chan=self.cfg.hw.soc.dacs.flux.ch[qi],
+            flux_chan=rfboard.fast_flux_ch(self.cfg, qi),
             flux_gain=self.cfg.device.qubit.sweet_spot_ac[qi],
             flux_settle=0.05,
         )
@@ -198,7 +198,7 @@ class HistogramFluxExperiment(QickExperiment):
         if "setup_reset" in self.cfg.expt and self.cfg.expt.setup_reset:
             final_delay = self.cfg.device.readout.final_delay[self.cfg.expt.qubit[0]]
         elif self.cfg.expt.active_reset:
-            final_delay = 1
+            final_delay = self._get_final_delay()
         else:
             final_delay = self.cfg.device.readout.final_delay[self.cfg.expt.qubit[0]]
 

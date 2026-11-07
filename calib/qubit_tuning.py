@@ -20,6 +20,7 @@ import numpy as np
 from ..helpers import config, rfboard
 from . import measure_func
 from .. import experiments as meas
+from ..experiments.single_qubit.t2 import MIN_PTS_PER_FRINGE
 
 # Configure matplotlib
 plt.rcParams["legend.handlelength"] = 0.5
@@ -275,7 +276,7 @@ def make_summary_figure(cfg_dict, progs, qi):
         progs["rspec"].display(ax=[ax[2][0]])
 
         # Add readout parameters caption
-        cap = f"Length: {auto_cfg.device.readout.readout_length[qi]:0.2f} $\mu$s"
+        cap = rf"Length: {auto_cfg.device.readout.readout_length[qi]:0.2f} $\mu$s"
         cap += f"\nGain: {auto_cfg.device.readout.gain[qi]}"
         ax[0][2].text(
             0.02,
@@ -293,7 +294,7 @@ def make_summary_figure(cfg_dict, progs, qi):
 
         # Display qubit spectroscopy
         progs["qspec"].display(ax=[ax[2][2]], plot_all=False)
-        ax[2][2].set_title(f"Qubit Freq: {auto_cfg.device.qubit.f_ge[qi]:0.2f} MHz")
+        ax[2][2].set_title(f"Qubit frequency: {auto_cfg.device.qubit.f_ge[qi]:0.2f} MHz")
         ax[2][2].axvline(x=auto_cfg.device.qubit.f_ge[qi], color="k", linestyle="--")
 
     finally:
@@ -343,7 +344,7 @@ def chi_fig(ax, qi, progs):
     )
 
     chi_val = progs["chid"][0].data["chi_val"]
-    cap = f"$\chi=${chi_val:0.2f} MHz"
+    cap = rf"$\chi=${chi_val:0.2f} MHz"
     ax.text(
         0.04,
         0.35,
@@ -592,7 +593,12 @@ def recenter(
     else:
         freq = ramsey_freq
 
-    params = {"ramsey_freq": freq}
+    # The detuning is unknown here, so sample the fringe 8 times per period on every try
+    # (the 3*T2r default span over 100 points aliases a 0.2 MHz fringe for T2r > 82 us and
+    # leaves too few points to trust above 41 us; see t2.MIN_PTS_PER_FRINGE)
+    expts = 100
+    pts_per_fringe = 8
+    params = {"ramsey_freq": freq, "expts": expts, "span": 3 * auto_cfg.device.qubit.T2r[qi]}
     freq_error = []
     freq_adjust = 0.7  # Adjustment factor for frequency correction
 
@@ -604,10 +610,19 @@ def recenter(
     # Iteratively refine frequency measurement
     while i < ntries and err > tol:
         print(f"Try {i}")
+        # Also after the branch below that doubles ramsey_freq
+        params["span"] = min(params["span"], (expts - 1) / (pts_per_fringe * abs(params["ramsey_freq"])))
         prog = meas.T2Experiment(cfg_dict, qi=qi, params=params)
 
+        if prog.data.get("fringe_pts_per_period", np.inf) < MIN_PTS_PER_FRINGE:
+            # Too coarse to trust (T2Experiment warned): the fringe may have aliased, and then
+            # new_freq is wrong however good the fit looks. Write nothing; retry at 8 points
+            # per period. Only reached if the span was stretched (check_dac_timing).
+            print("Fringe sampled too coarsely, shrinking the span and retrying")
+            params["span"] = (prog.cfg.expt.expts - 1) / (pts_per_fringe * abs(prog.cfg.expt.ramsey_freq))
+            err = 2 * tol
         # If the scan succeeds or if the frequency error is small, update params
-        if prog.status or prog.data["fit_err_par"][1] < max_err:
+        elif prog.status or prog.data["fit_err_par"][1] < max_err:
             freq_error.append(prog.data["f_err"])
             err = np.abs(freq_error[-1])
             print(f"Scan successful. New frequency error is {freq_error[-1]:0.3f} MHz")

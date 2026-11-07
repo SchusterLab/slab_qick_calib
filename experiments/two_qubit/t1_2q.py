@@ -215,10 +215,10 @@ class T1_2Q(QickExperiment2Q):
     ):
 
         title = [f"$T_1$ Q{q}" for q in self.cfg.expt.qubit]
-        xlabel = "Wait Time ($\mu$s)"
+        xlabel = r"Wait Time ($\mu$s)"
 
         caption_params = [
-            {"index": 2, "format": "$T_1$ fit: {val:.3} $\pm$ {err:.2} $\mu$s"},
+            {"index": 2, "format": r"$T_1$ fit: {val:.1f} $\pm$ {err:.1f} $\mu$s"},
         ]
         fitfunc = fitter.expfunc
 

@@ -22,6 +22,7 @@ from ..general.qick_program import QickProgram
 from ...analysis.flux_filter import make_full_predistorted_step, make_slow_ramp
 
 from ...analysis import fitting as fitter
+from ...helpers import rfboard
 FIT_FUNC = fitter.lorfunc
 FITTER_FUNC = fitter.fitlor
 
@@ -234,7 +235,7 @@ class QubitSpecPredist(QickExperiment):
             # Flux defaults
             "flux": True,
             "flux2": False,
-            "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+            "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
             "flux_gain": self.cfg.device.qubit.sweet_spot_ac[qi],
             "flux_lead_time": 0.035,
             "flux_trail_time": 0.025,
@@ -379,8 +380,8 @@ class QubitSpecPredist(QickExperiment):
         axes[1].axvline(e.flux_lead_time, color="C2", ls=":", lw=0.8)
         axes[1].set_xlabel("Time (µs)")
         axes[1].set_ylabel("DAC output")
-        info = (f"gain_scale={env['gain_scale']:.3f}, "
-                f"QICK gain={e.flux_gain * env['gain_scale']:.4f}")
+        info = (f"Gain scale: {env['gain_scale']:.3f}, "
+                f"QICK gain: {e.flux_gain * env['gain_scale']:.4f}")
         axes[1].text(0.98, 0.02, info, transform=axes[1].transAxes,
                      ha="right", va="bottom", fontsize=8)
 
@@ -392,7 +393,7 @@ class QubitSpecPredist(QickExperiment):
         fitfunc = self.fitfunc
         xlabel = "Qubit Frequency (MHz)"
         title = (f"Spectroscopy Q{self.cfg.expt.qubit[0]} "
-                 f"(Flux Gain {self.cfg.expt.flux_gain}, predistorted)")
+                 f"(Flux Gain {self.cfg.expt.flux_gain:.4g}, predistorted)")
         if self.cfg.expt.checkEF:
             title = "EF " + title
 

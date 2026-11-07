@@ -30,6 +30,12 @@ from ...exp_handling.datamanagement import AttrDict
 from ...helpers import config
 FITTER_FUNC = fitter.fitsin
 FIT_FUNC = fitter.sinfunc
+# Title text for the pulse parameter held fixed in a Rabi sweep, keyed by cfg.expt name
+PULSE_PARAM_TEXT = {
+    "sigma": r"$\sigma$ {:.3g} $\mu$s",
+    "length": r"length {:.3g} $\mu$s",
+    "gain": "gain {:.3g}",
+}
 # ====================================================== #
 
 
@@ -528,7 +534,11 @@ class RabiExperiment(QickExperiment):
 
         # Set up plot title and labels
         title, xlabel = self._get_plot_labels()
-        caption_params = [{"index": "pi_length", "format": "$\pi$ length: {val:.3f}"}]
+        if self.cfg.expt.sweep == "amp":
+            pi_text = r"$\pi$ gain: {val:.3f}"
+        else:
+            pi_text = r"$\pi$ length: {val:.3f} $\mu$s"
+        caption_params = [{"index": "pi_length", "format": pi_text}]
 
         # Display the results
         super().display(
@@ -556,11 +566,11 @@ class RabiExperiment(QickExperiment):
             param_name = "sigma"
         else:
             title = "Length"
-            xlabel = "Pulse Length ($\mu$s)"
+            xlabel = r"Pulse Length ($\mu$s)"
             param_name = "gain"
         
         param_value = self.cfg.expt[param_name]
-        title += f" Rabi Q{q} (Pulse {param_name} {param_value}"
+        title += f" Rabi Q{q} (Pulse {PULSE_PARAM_TEXT[param_name].format(param_value)}"
         
         if self.cfg.expt.checkEF:
             title += ", EF)"
@@ -838,12 +848,12 @@ class RabiChevronExperiment(QickExperiment2DSimple):
                 param = "length"
         else:
             sweep_type = "Length"
-            self.xlabel = "Pulse Length ($\mu$s)"
+            self.xlabel = r"Pulse Length ($\mu$s)"
             param = "gain"
 
         self.title = (
             f"{title_prefix}{sweep_type} Rabi Q{self.cfg.expt.qubit[0]} "
-            f"(Pulse {param} {self.cfg.expt[param]})"
+            f"(Pulse {PULSE_PARAM_TEXT[param].format(self.cfg.expt[param])})"
         )
         self.ylabel = "Frequency (MHz)"
         
@@ -858,14 +868,17 @@ class RabiChevronExperiment(QickExperiment2DSimple):
         ax[0].plot(detuning, data["chevron_freqs"], 'o')
         if data.get("chevron_freq_fit") is not None and len(data["chevron_freq_fit"]) > 0:
             ax[0].plot(detuning, chevron_freq(detuning, *data["chevron_freq_fit"]), 'r-')
-        ax[0].set_ylabel("Rabi Frequency (MHz)")
+        # The sine fit's frequency is per x unit: per gain for amplitude sweeps, MHz for length sweeps
+        ax[0].set_ylabel(
+            "Rabi Frequency (cycles / gain)" if self.cfg.expt.sweep == "amp" else "Rabi Frequency (MHz)"
+        )
         ax[0].set_title("Chevron Frequency vs Detuning")
 
         # Plot amplitude vs. detuning
         ax[1].plot(detuning, data["chevron_amps"], 'o')
         if data.get("chevron_amp_fit") is not None and len(data["chevron_amp_fit"]) > 0:
             ax[1].plot(detuning, chevron_amp(detuning, *data["chevron_amp_fit"]), 'r-')
-        ax[1].set_xlabel("$\Delta$ Frequency (MHz)")
+        ax[1].set_xlabel(r"$\Delta$ Frequency (MHz)")
         ax[1].set_ylabel("Rabi Amplitude")
         ax[1].set_title("Chevron Amplitude vs Detuning")
 
@@ -1029,14 +1042,19 @@ class Rabi2D(QickExperiment2DSimple):
             title = "EF " + title
         
         if self.cfg.expt.sweep == "length":
-            xlabel = "Pulse Length ($\mu$s)"
+            xlabel = r"Pulse Length ($\mu$s)"
             param = "gain"
         else:
             xlabel = "Gain / Max Gain"
             param = "sigma" if self.cfg.expt.type == "gauss" else "length"
 
-        title += f" Q{self.cfg.expt.qubit[0]} (Pulse {param} {self.cfg.expt[param]})"
-        ylabel = f"{self.cfg.expt['yval'].title()}"
+        title += f" Q{self.cfg.expt.qubit[0]} (Pulse {PULSE_PARAM_TEXT[param].format(self.cfg.expt[param])})"
+        ylabel = {
+            "sigma": r"Pulse $\sigma$ ($\mu$s)",
+            "length": r"Pulse Length ($\mu$s)",
+            "gain": "Gain / Max Gain",
+            "freq": "Frequency (MHz)",
+        }.get(self.cfg.expt["yval"], self.cfg.expt["yval"].title())
 
         # Display the 2D plot
         super().display(
@@ -1217,7 +1235,7 @@ class RabiGainLength2D(QickExperiment2DSimple):
                         data["pi_gains"][valid],
                         data["ypts"][valid],
                         "r.-",
-                        label="$\pi$ gain",
+                        label=r"$\pi$ gain",
                     )
                     ax.set_xlim(np.min(data["xpts"]), np.max(data["xpts"]))
                     ax.legend()
@@ -1229,11 +1247,14 @@ class RabiGainLength2D(QickExperiment2DSimple):
         """Set the plot title and axis labels, also used by the live plotter."""
         q = self.cfg.expt.qubit[0]
         ef = ", EF" if self.cfg.expt.checkEF else ""
+        pulse = {"gauss": "Gaussian", "const": "constant", "flat_top": "flat-top"}.get(
+            self.cfg.expt.pulse_type, self.cfg.expt.pulse_type
+        )
         self.title = (
-            f"Gain vs Length Rabi Q{q} ({self.cfg.expt.pulse_type} pulse{ef})"
+            f"Gain vs Length Rabi Q{q} ({pulse} pulse{ef})"
         )
         self.xlabel = "Gain / Max Gain"
-        self.ylabel = "Pulse Length ($\mu$s)"
+        self.ylabel = r"Pulse Length ($\mu$s)"
 
 
 # Helper functions for fitting the chevron pattern

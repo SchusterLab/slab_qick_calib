@@ -31,6 +31,26 @@ auto_cfg = rfboard.activate_qubit_rf(qi, soc, auto_cfg, cfg_file=cfg_path)
 # Set DC flux bias if needed
 soc.rfb_set_bias(auto_cfg['hw']['soc']['dacs']['flux']['dc_ch'][qi], 0.0)
 ```
+`rfb_set_bias` steps the voltage instantly, and DC sweeps (`QubitSpecFlux`, `ResSpecFlux`) leave the last
+value applied. To bring a line back gradually from wherever it is: `rfboard.ramp_qubit_dc_bias(qi, soc, auto_cfg,
+target=0.0, step=0.01, delay=0.05)` (by qubit), or `rfboard.ramp_dc_bias(soc, ch, ...)` (by channel).
+
+### Flux bias from a Yokogawa GS200
+The RF-board DC outputs can't supply enough current for some flux lines; `helpers/yoko.py` drives a GS200
+(SCPI over TCP port 7655) in current mode (mA) or voltage mode (V). `ResSpecFlux` and `QubitSpecFlux` take it
+as `bias_source`, and then `dc_start`/`dc_stop` (and the fitted sweet spot / `dc_quad_*`, with the unit recorded
+in `hw.soc.dacs.flux.dc_bias_unit`) are in that unit. Every Yoko move is ramped at the given speed:
+```python
+from slab_qick_calib.helpers.yoko import connect_yoko, ramp_current_mA, YokoBias
+dcflux = connect_yoko(address='10.108.30.37'); dcflux.set_output(True)
+rflux = meas.ResSpecFlux(cfg_dict, qi=qi, bias_source=YokoBias(dcflux, ramp_speed_mA_per_s=0.01),
+                         params={'dc_start': -1, 'dc_stop': 1, 'expts_dc': 41})
+qflux = meas.QubitSpecFlux(cfg_dict, qi=qi, bias_source=YokoBias(dcflux, ramp_speed_mA_per_s=0.01),
+                           params={'dc_start': -1, 'dc_stop': 1, 'expts_dc': 41, 'recenter_res': True})
+ramp_current_mA(dcflux, 0.0, ramp_speed_mA_per_s=0.01)
+```
+Voltage mode: `connect_yoko(..., mode='voltage', current_limit_mA=...)` (or `dcflux.set_mode('voltage')` with the
+output off), `YokoVoltageBias(dcflux, ramp_speed_V_per_s=...)`, and `ramp_voltage_V(dcflux, 0.0)`.
 
 ### Running an experiment
 All experiment classes take `cfg_dict` and follow the same pattern:
@@ -59,6 +79,12 @@ expt.save_data(data=data)
 - `aliases.soc`: Pyro name of the board (bf1_soc)
 - `hw.soc.dacs.flux.ch[qi]`: fast flux DAC channel per qubit
 - `hw.soc.dacs.flux.dc_ch[qi]`: DC bias channel per qubit
+- `hw.soc.dacs.flux.fast_enabled[qi]` / `dc_enabled[qi]`: whether the qubit has a fast-flux / DC bias line
+  (a missing flag counts as present). Get channels with `rfboard.fast_flux_ch(cfg, qi)` /
+  `rfboard.dc_flux_ch(cfg, qi)`, which raise if the line is disabled; `activate_qubit_rf` only sets DC bias when `dc_enabled`.
+- `hw.soc.dacs.flux.quad_a/b/c[qi]`: qubit freq vs fast-flux gain, f = a·g² + b·g + c (from `QubitSpecFastFlux.update()`)
+- `hw.soc.dacs.flux.dc_quad_a/b/c[qi]`: qubit freq vs DC bias, f = a·V² + b·V + c, plus `device.qubit.sweet_spot_dc`
+  (from `QubitSpecFlux.update()`; `fit_model='transmon'` also writes `dc_transmon_*` with period/offset in V)
 - `hw.soc.dacs.flux.type[qi]`: generator type ('int' = interpolated, 'full' = full-speed)
 - `device.qubit.f_ge[qi]`, `device.qubit.sweet_spot_ac[qi]`: qubit params
 
@@ -76,6 +102,9 @@ soccfg.get_maxv(ch)       # max int16 value with safety margin
 - All experiment parameter defaults must be declared in `params_def` in the Experiment `__init__`, not buried as `.get()` fallbacks elsewhere.
 - Program classes and `acquire`/`analyze`/`display` methods should use direct attribute access on `cfg.expt` (e.g. `cfg.expt.length`), never `cfg.expt.get("key", default)`. By the time the Program runs, every key it needs must already exist.
 - `.get()` on `params` dict (before merge into `cfg.expt`) is fine for pre-init logic. `.get()` on `data` dicts (checking optional analysis results) is also fine.
+- Envelope names must be unique per shape within a program. qick fixes a pulse's envelope address when the pulse
+  is added but loads only the envelopes still in its table, so re-adding a name leaves earlier pulses playing
+  stale memory. `QickProgram.make_pulse` uses `gauss_envelope()` (one name per sigma/length, added once).
 
 ## Notebooks
 - All notebooks should have autoreload at the top:
@@ -141,3 +170,46 @@ QubitSpecPredist(cfg_dict, qi=2, style="medium", params={
 - Envelope length must fit in memory: `duration_us * f_fabric < maxlen`
 - For longer pulses, use `mode="periodic"` on a const segment or chain multiple pulses
 - `maxv_scale=0.9` (prevents interpolation overshoot) — already handled by `soccfg.get_maxv()`
+
+## T1 of the f state
+
+`T1fExperiment` (`experiments/single_qubit/t1_f.py`, passive only) prepares g, e and f, waits, applies a post-rotation
+(none / π_ge, optionally π_ef) and keeps every shot. Shots are assigned to g/e/f readout blobs; the shortest-wait points
+of each preparation calibrate the assignment matrix per rotation, and the stacked rotations are inverted to P_g, P_e, P_f.
+The π_ge rotation separates f from e even where their blobs overlap. Fits give `t1_e`, `t1_f` and the f→e branching
+fraction `branch_fe` (from the e population of the f preparation). `scripts/run_t1f_S130_Quad2.py` runs it per qubit
+with a fresh T1, an e–f recalibration and `--after-pid` / `--dry-run` options.
+
+## CPMG and noise spectroscopy
+
+- `T2Experiment(..., params={'experiment_type': 'cpmg', 'num_pi': N, ...})`; N > 10 uses the hardware-loop
+  program `T2ProgramASM`. The tProc wave FIFO holds 512 pulses per port and the core outruns the generator, so
+  the loop queues every pulse `fifo_lead` µs (default 1.0) ahead and waits for real time after each π pulse.
+  Without that throttle anything past ~500 pulses silently loses the final π/2 (readout at the g/e midpoint,
+  no fringe at any wait); the `TPROC_CFG[11]` pause bit in `helpers/tproc.py` did not prevent it on bf1_soc.
+- The swept delay must step by ≥ 1 tProc cycle (2.33 ns), so `span ≥ 2.33 ns × (expts−1) × 2N`; use fewer
+  points (30–40) at large N. The x axis is the wait only; the sequence also contains `N × t_π` of pulses.
+  Once that floor sets the step, keep `ramsey_freq ≤ 1/(4 × 2.33 ns × 2N)` (15 kHz at N = 3500): `T2Experiment`
+  warns below 4 wait points per fringe period (and for a Ramsey fails the fit status, since the fringe can alias).
+- Set `start` so the gap between pulses is ≥ 2 pulse lengths, and keep `span` fixed (e.g. 3×T2e) rather than
+  chaining it from the previous fit. With π pulses shorter than ~25 ns the first-point period also has to clear
+  the loop limit below.
+- The loop needs ~13 tProc core cycles (60 ns on bf1_soc) per π pulse; with a shorter first-point period
+  `t_π + start/N` the core falls behind by the deficit every pulse. Once the lag passes `fifo_lead` the readout goes
+  out late, and with active reset (≥ 2 rounds) the first reset readout's trigger is then dropped, which shifts every
+  later value of the acquisition by one slot (no fringe at any wait, nothing reported). `T2ProgramASM` budgets 14
+  core cycles (65 ns) per pulse and raises if `(N−1)·(65 ns − period)` would exceed 0.8 × `fifo_lead`, naming the
+  start to use.
+- Prefer passive reset for CPMG noise spectroscopy. With active reset (1 µs final delay) population the g–e reset
+  can't remove (|f⟩, from pulse and readout leakage) carries over between shots: lower contrast, a relaxing
+  baseline, and a longer-looking T1 (Q3 on S130 Quad2: ~730 µs active vs ~550 µs passive, interleaved).
+- `analysis/noise_spectroscopy.py` turns CPMG runs into the frequency-noise spectrum:
+  ```python
+  from slab_qick_calib.analysis.noise_spectroscopy import cpmg_noise_spectrum, find_cpmg_files
+  files = find_cpmg_files(expt_path, qi=5, n_last=12)
+  res = cpmg_noise_spectrum(files, method="both", save_path=f"{expt_path}/images/cpmg_spectrum_q5.png")
+  ```
+  One point per N from the exponential T2: `S_f(N/2T2) = (1/T2 − 1/2T1)/8 / c(α)` in Hz²/Hz (one-sided), with
+  the harmonic factor `c(α)` and T1 from the stored config (override with `T1=`; the high-N points are sensitive
+  to it). `method="both"` adds stretched-envelope curves per N; `chi_from_spectrum` / `predict_decay` give the
+  exact finite-pulse-width filter for forward modelling. Runs with N < 10 are shown hollow (broad filter).

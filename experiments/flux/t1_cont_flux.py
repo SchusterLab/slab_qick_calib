@@ -4,6 +4,7 @@ from datetime import datetime
 from tqdm import tqdm
 
 from ...analysis import fitting as fitter
+from ...helpers import rfboard
 from ...exp_handling.datamanagement import AttrDict
 from ..general.qick_experiment import QickExperimentLoop, DataProcessor
 from ..general.qick_program import QickProgram
@@ -150,7 +151,7 @@ class T1ContFluxExperiment(QickExperimentLoop):
             "calib_wait_short": 0.05,
             "calib_wait_long": 20.0,
             "flux": True,
-            "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+            "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
             "flux_gain": 0.0,
             "flux_readout_wait": 0.1,
             "freq_span": freq_span,

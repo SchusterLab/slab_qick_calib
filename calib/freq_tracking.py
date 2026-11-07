@@ -54,6 +54,7 @@ import numpy as np
 from ..helpers import config, rfboard
 from ..analysis import fitting as fitter
 import slab_qick_calib.experiments as meas
+from ..experiments.single_qubit.t2 import MIN_PTS_PER_FRINGE
 
 # Fit-quality floor. A qubit peak can wash out entirely (unlike a resonator dip),
 # and curve_fit returns confident garbage rather than raising when it does.
@@ -181,6 +182,10 @@ def _close_new_figs(before):
 # for each of ~1000 sweeps is slow and leaks; clearing one axis is not.
 _SWEEP_FIG = [None]
 
+# Axis labels for the data keys a sweep's ``signal`` can name
+_SIGNAL_LABELS = {"amps": "Amplitude (ADC units)", "avgi": "I (ADC units)",
+                  "avgq": "Q (ADC units)", "phases": "Phase (radians)"}
+
 
 def _save_sweep_image(path, x, y, xlabel, ylabel, fitfunc=None, fitpars=None):
     """
@@ -253,6 +258,30 @@ def _relocate(cfg_dict, qi, start="coarse", reps_cap=None, verbose=True):
         print(f"    Q{qi} relocation {'found' if found else 'FAILED'} after "
               f"{ntries} scan(s); f_ge = {f_ge:.4f} MHz")
     return bool(found), float(f_ge)
+
+
+def _ramsey_ambiguous(expt, qi, fadj):
+    """
+    Whether a Ramsey frequency correction is too large to trust its sign.
+
+    T2Experiment fits the fringe frequency f_fit and takes the smaller of the
+    two candidate detunings, ramsey_freq - f_fit, over ramsey_freq + f_fit.
+    That pick is right whenever the correction is within ramsey_freq. Beyond
+    that both candidates are equally consistent with the fringes, and the pick
+    is wrong whenever the qubit sits above the drive. Written back, a wrong
+    pick moves the drive further from the qubit, the next round's error is
+    larger still, and the drive runs away by ~100-200 kHz per round -- seen on
+    L004 Quad1 Q1 and Q3.
+
+    Returns (ambiguous, correction_MHz, ramsey_freq_MHz). An experiment
+    without the needed config reads as unambiguous, i.e. the old behavior.
+    """
+    try:
+        rf = abs(float(expt.cfg.expt.ramsey_freq))
+        corr = float(fadj) - float(expt.cfg.device.qubit.f_ge[qi])
+    except Exception:
+        return False, np.nan, np.nan
+    return bool(abs(corr) > rf), corr, rf
 
 
 def _write_back(cfg_file, qi, kind, expt, value, r2, fadj=np.nan,
@@ -464,6 +493,8 @@ def _run_coherence(cfg_dict, qi, f_ge, kind, expts=40, reps=None, span_mult=3.7,
             # the error on the corrected f_ge -- the same quantity
             # time_tracking records as 'fge_err'.
             raw["f_err"] = _cov(1)
+            # Wait points per ramsey_freq period, recorded by T2Experiment.acquire
+            raw["fringe_pts"] = float(np.ravel(data.get("fringe_pts_per_period", np.inf))[0])
         raw["expt"] = expt      # kept so the caller can write back to the config
         return val, float(data.get("r2", np.nan)), fadj, raw, elapsed
     except Exception:
@@ -1007,7 +1038,8 @@ def track_qubit_freqs(
                         if save_images and not res_from_config:
                             _save_sweep_image(
                                 img_root / "resonator" / f"q{qi}_r{i:04d}.png",
-                                rfreq, rsig, "Readout Frequency (MHz)", signal,
+                                rfreq, rsig, "Readout Frequency (MHz)",
+                                _SIGNAL_LABELS.get(signal, signal),
                                 fitter.lorfunc, res_fit["pars"])
                     except KeyboardInterrupt:
                         raise
@@ -1030,7 +1062,8 @@ def track_qubit_freqs(
                 if save_images and not spec_from_config:
                     _save_sweep_image(
                         img_root / "spectroscopy" / f"q{qi}_r{i:04d}.png",
-                        freq, sig, f"Q{qi} Drive Frequency (MHz)", signal,
+                        freq, sig, f"Q{qi} Drive Frequency (MHz)",
+                        _SIGNAL_LABELS.get(signal, signal),
                         fitter.lorfunc, fit["pars"])
                 for k in ("f0", "kappa", "sigma_f", "r2", "amp"):
                     d[k].append(fit[k])
@@ -1155,7 +1188,7 @@ def track_qubit_freqs(
                                 _save_sweep_image(
                                     img_root / kind / f"q{qi}_r{i:04d}.png",
                                     craw["xpts"], craw.get("avgi", craw["xpts"]),
-                                    "Wait Time ($\\mu$s)", "avgi",
+                                    "Wait Time ($\\mu$s)", "I (ADC units)",
                                     craw.get("fitfunc"), craw.get("fitpars"))
                             good = (np.isfinite(val) and val > 0
                                     and np.isfinite(vr2) and vr2 > COH_MIN_R2)
@@ -1164,21 +1197,58 @@ def track_qubit_freqs(
                             # its f_ge beats any spectroscopy fit. It supersedes
                             # whatever the spectroscopy gave, and its failure is
                             # what triggers a relocation sweep next round.
+                            ambiguous = False
+                            undersampled = False
                             if kind == "ramsey":
                                 if good and np.isfinite(fadj):
-                                    f_track = fadj
-                                    f_track_err = (craw or {}).get("f_err", np.nan)
-                                    f_track_src = 2.0
-                                    relocate.discard(qi)
+                                    ambiguous, corr, rf = _ramsey_ambiguous(
+                                        (craw or {}).get("expt"), qi, fadj)
+                                    # Right after spectroscopy placed the drive,
+                                    # a large correction is the expected case --
+                                    # a line fit is far coarser than Ramsey -- so
+                                    # it is followed once. Runaway needs the
+                                    # correction applied round after round.
+                                    if relocated is not None or (run_spec and trust):
+                                        ambiguous = False
+                                    # Too few wait points per ramsey_freq period: a
+                                    # qubit within ramsey_freq of the drive can alias
+                                    # with a good fit, and an aliased correction stays
+                                    # below ramsey_freq, so the sign check can't catch
+                                    # it. Not exempted above: moving the drive does not
+                                    # fix the sampling.
+                                    pts = (craw or {}).get("fringe_pts", np.inf)
+                                    undersampled = pts < MIN_PTS_PER_FRINGE
+                                    if ambiguous or undersampled:
+                                        # The qubit is still visible, so no
+                                        # relocation -- just don't follow it
+                                        relocate.discard(qi)
+                                        if verbose and undersampled:
+                                            print(f"      Q{qi} Ramsey samples the fringe "
+                                                  f"{pts:.1f} times per period (< "
+                                                  f"{MIN_PTS_PER_FRINGE}) -- may be aliased, "
+                                                  f"f_ge held")
+                                        elif verbose:
+                                            print(f"      Q{qi} Ramsey correction "
+                                                  f"{1e3*corr:+.1f} kHz exceeds "
+                                                  f"ramsey_freq {1e3*rf:.1f} kHz -- "
+                                                  f"sign ambiguous, f_ge held")
+                                    else:
+                                        f_track = fadj
+                                        f_track_err = (craw or {}).get("f_err", np.nan)
+                                        f_track_src = 2.0
+                                        relocate.discard(qi)
                                 elif spec_on_fail:
                                     relocate.add(qi)
                                     if verbose:
                                         print(f"      Q{qi} Ramsey unusable -- "
                                               f"queued for relocation")
                             if update_config and good:
+                                # An ambiguous or undersampled Ramsey still gives
+                                # a good T2r; only its f_ge is withheld
                                 w = _write_back(
                                     cfg_dict["cfg_file"], qi, kind,
-                                    (craw or {}).get("expt"), val, vr2, fadj,
+                                    (craw or {}).get("expt"), val, vr2,
+                                    np.nan if (ambiguous or undersampled) else fadj,
                                     update_final_delay=update_final_delay)
                                 if verbose and w:
                                     print(f"      -> config: {w}")
@@ -1395,7 +1465,7 @@ def plot_tracking(tracking, save_dir, signal_label="|S21| (ADC units)",
             std = 1e3 * np.nanstd(f0[ok])
             n_ram = int(np.sum(src[ok] == 2))
             ax.set_ylabel(f"Q{qi} $f_{{ge}}$ (MHz)")
-            ax.text(0.02, 0.95, f"drift {drift:.0f} kHz, std {std:.0f} kHz\n"
+            ax.text(0.02, 0.95, f"drift {drift:.0f} kHz, std. dev. {std:.0f} kHz\n"
                                 f"{int(ok.sum())}/{len(ok)} good "
                                 f"({n_ram} Ramsey)",
                     transform=ax.transAxes, va="top", fontsize=8)
@@ -1424,7 +1494,7 @@ def plot_tracking(tracking, save_dir, signal_label="|S21| (ADC units)",
                             elinewidth=0.8, capsize=0)
                 ax.text(0.02, 0.95,
                         f"drift {1e3*np.ptp(rf[m]):.0f} kHz, "
-                        f"std {1e3*np.std(rf[m]):.0f} kHz\n"
+                        f"std. dev. {1e3*np.std(rf[m]):.0f} kHz\n"
                         f"{int(m.sum())}/{len(rf)} good",
                         transform=ax.transAxes, va="top", fontsize=8)
             else:
@@ -1458,12 +1528,12 @@ def plot_tracking(tracking, save_dir, signal_label="|S21| (ADC units)",
             if np.any(m):
                 ax.plot(t[m], v[m], ".-", ms=5, lw=1)
                 ax.text(0.02, 0.95,
-                        f"mean {np.mean(v[m]):.1f} us, "
-                        f"std {np.std(v[m]):.1f} us\n"
+                        f"mean {np.mean(v[m]):.1f} $\\mu$s, "
+                        f"std. dev. {np.std(v[m]):.1f} $\\mu$s\n"
                         f"{int(m.sum())}/{int(np.isfinite(v).sum())} kept",
                         transform=ax.transAxes, va="top", fontsize=8)
             else:
-                ax.text(0.5, 0.5, f"Q{qi}: no usable {kind} fits",
+                ax.text(0.5, 0.5, f"Q{qi}: no usable {label} fits",
                         transform=ax.transAxes, ha="center")
             ax.set_xlabel("Lab Time (hr)")
             ax.set_ylabel(f"Q{qi} {label} ($\\mu$s)")

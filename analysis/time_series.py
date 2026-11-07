@@ -270,7 +270,7 @@ def analyze_qubit_psd(
         white_lorentzian(fit_freqs, *popt_white),
         linewidth=1.5,
         linestyle=":",
-        label=f"White+Lorentz: $A$={A_white:.2e}, $\\gamma$={1/gamma_white:.0f} s",
+        label=f"White + Lorentzian: $A$={A_white:.2e}, $1/\\gamma$={1/gamma_white:.0f} s",
             )
 
         # Initial guesses: A_fit, alpha_fit, B=fit_psd.max(), f0=fit_freqs[np.argmax(fit_psd)], gamma=fit_freqs.ptp()/10
@@ -302,7 +302,7 @@ def analyze_qubit_psd(
             fit_freqs,
             power_law_lorentzian(fit_freqs, *popt2),
             linewidth=1.5,
-            label=f"Power+Lorentz: $f^{{{alpha2:.2f}}}$ + $\gamma$({1/gamma2:.0f} s)",
+            label=rf"Power law + Lorentzian: $f^{{{alpha2:.2f}}}$, $1/\gamma$={1/gamma2:.0f} s",
         )
 
         # Add fit results to plot
@@ -319,7 +319,12 @@ def analyze_qubit_psd(
 
         ax2.set_xlabel("Frequency (Hz)")
         ax2.set_ylabel("PSD")
-        ax2.set_title(f"{parameter_name} Power Spectral Density (SNR: {snr_db:.1f} dB)")
+        param_label = {
+            "T1": "$T_1$", "t1": "$T_1$", "t2": "$T_2$", "t2r": "$T_{2,R}$", "t2e": "$T_{2,E}$",
+            "tphi": r"$T_\phi$", "Gamma1": r"$\Gamma_1$", "Gamma2": r"$\Gamma_2$",
+            "Gammaphi": r"$\Gamma_\phi$", "f_ge": "$f_{ge}$",
+        }.get(parameter_name, parameter_name)
+        ax2.set_title(f"{param_label} Power Spectral Density (SNR: {snr_db:.1f} dB)")
         ax2.grid(True, alpha=0.3)
         ax2.legend()
 

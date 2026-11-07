@@ -392,7 +392,7 @@ class StarkSpec(QickExperiment2DSweep):
         xlabel = "Qubit Frequency (MHz)"
 
         title = (
-            f"Stark Spectroscopy Q{self.cfg.expt.qubit[0]} (Gain {self.cfg.expt.gain})"
+            f"Stark Spectroscopy Q{self.cfg.expt.qubit[0]} (Gain {self.cfg.expt.gain:.4g})"
         )
 
         # Define which fit parameters to display in caption
@@ -429,7 +429,7 @@ class StarkSpec(QickExperiment2DSweep):
         ax[1].plot(self.data["stark_gain"], self.data["gamma"], "o")
         ax[1].set_xlabel("Stark Gain")
         ax[0].set_ylabel("Frequency (MHz)")
-        ax[1].set_ylabel("Gamma (MHz)")
+        ax[1].set_ylabel("Linewidth (MHz)")
         
 
 # Define a quadratic function

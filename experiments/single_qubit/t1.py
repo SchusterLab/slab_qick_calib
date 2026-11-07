@@ -5,7 +5,7 @@ from qick import *
 from qick.asm_v2 import QickSweep1D
 from tqdm import tqdm
 
-from ...helpers import config
+from ...helpers import config, rfboard
 from ...analysis import fitting as fitter
 from ...exp_handling.datamanagement import AttrDict
 from ..general.qick_experiment import QickExperiment, QickExperiment2DSimple
@@ -14,7 +14,7 @@ from ..general.qick_program import QickProgram
 
 FIT_FUNC = fitter.expfunc
 FITTER_FUNC = fitter.fitexp
-XLABEL = "Wait Time ($\mu$s)"
+XLABEL = r"Wait Time ($\mu$s)"
 """
 T1 Experiment Module
 
@@ -256,7 +256,7 @@ class T1Experiment(QickExperiment):
         }
         if params.get("flux", False):
             flux_params = {
-                "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+                "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
                 "flux_gain": 0.1,
                 "flux_readout_wait": 0.1,
                 "neg_flux_pulse": False,
@@ -380,12 +380,12 @@ class T1Experiment(QickExperiment):
             )
             if converter is not None:
                 freq = converter.gain_to_freq(flux_gain)
-                title += f", Freq {freq:.3f} MHz"
+                title += f", Frequency {freq:.3f} MHz"
             title += ")"
 
         # Define caption parameters to display T1 fit result
         caption_params = [
-            {"index": 2, "format": "$T_1$ fit: {val:.3} $\pm$ {err:.2} $\mu$s"},
+            {"index": 2, "format": r"$T_1$ fit: {val:.3g} $\pm$ {err:.2g} $\mu$s"},
         ]
 
         # Call parent class display method
@@ -567,9 +567,9 @@ class T1_2D(QickExperiment2DSimple):
             data = self.data
 
         # Set plot labels
-        title = f"$T_1$ 2D Q{self.cfg.expt.qubit}"
-        xlabel = f"Wait Time ($\mu$s)"
-        ylabel = "Time (s)"
+        title = f"$T_1$ 2D Q{self.cfg.expt.qubit[0]}"
+        xlabel = r"Wait Time ($\mu$s)"
+        ylabel = "Time (hours)"
 
         # Call parent class display method
         super().display(
@@ -785,7 +785,7 @@ class T1FastFlux(QickFluxSweep):
         else:
             ax.plot(gain_pts, t1_list, ".-")
         ax.set_xlabel("Flux Gain")
-        ax.set_ylabel("$T_1$ ($\mu$s)")
+        ax.set_ylabel(r"$T_1$ ($\mu$s)")
         self.save_fig(fig, suffix="_t1_vs_gain")
 
         if "freq_pts" in data:
@@ -808,7 +808,7 @@ class T1FastFlux(QickFluxSweep):
             else:
                 ax.plot(freq_pts, t1_list, ".-")
             ax.set_xlabel("Frequency (MHz)")
-            ax.set_ylabel("$T_1$ ($\mu$s)")
+            ax.set_ylabel(r"$T_1$ ($\mu$s)")
             self.save_fig(fig, suffix="_t1_vs_freq")
 
             fig, axes = plt.subplots(3, 2, figsize=(10, 10), sharex=True)
@@ -877,7 +877,7 @@ class T1FastFlux(QickFluxSweep):
             step = max(1, n // max_ticks)
             tick_idx = np.arange(0, n, step)
             ax.set_yticks(tick_idx)
-            ax.set_yticklabels([f"{label_pts[j]:.1f}" for j in tick_idx])
+            ax.set_yticklabels([f"{label_pts[j]:.1f}" if use_freq else f"{label_pts[j]:.3f}" for j in tick_idx])
             ax.set_ylim(-0.5, n - 0.5)
             self.save_fig(fig, suffix="_waterfall")
 

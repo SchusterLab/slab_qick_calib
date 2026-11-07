@@ -18,6 +18,22 @@ The module contains two main classes:
 """
 
 
+def gauss_envelope(prog, ch, sigma, length, even_length):
+    """
+    Name of a Gaussian envelope on generator ch, adding it the first time it is used.
+
+    qick fixes a pulse's envelope address when the pulse is added, but only loads the
+    envelopes still in its table. Re-adding a name therefore strands every earlier
+    pulse that used it on envelope memory this program never writes (e.g. the pi/2
+    pulses of a T2 sequence played whatever an earlier program left there). Each
+    distinct shape gets its own name and is added once.
+    """
+    name = f"gauss_{float(sigma):.9g}_{float(length):.9g}" + ("_even" if even_length else "")
+    if name not in prog.envelopes[ch]["envs"]:
+        prog.add_gauss(ch=ch, name=name, sigma=sigma, length=length, even_length=even_length)
+    return name
+
+
 class QickProgram(AveragerProgramV2):
     """
     Base class for single-qubit quantum experiments using the QICK framework.
@@ -212,6 +228,17 @@ class QickProgram(AveragerProgramV2):
                 ch=self.qubit_ch, nqz=self.qubit_nqz
             )  # Declare qubit signal generator
 
+            # f clearing for active reset (device.readout.reset_f): the readout can leave the
+            # qubit in |f>, which the conditional ge pi cannot return; reset() then plays this
+            # pi_ef after each round that is followed by another one
+            if "active_reset" in cfg.expt and cfg.expt.active_reset and cfg.expt.reset_f:
+                q = cfg.expt.qubit[0]
+                pulse = {key: value[q] for key, value in cfg.device.qubit.pulses.pi_ef.items()}
+                pulse["freq"] = cfg.device.qubit.f_ef[q]
+                if "phase" not in pulse:
+                    pulse["phase"] = 0
+                self.make_pulse(pulse, "pi_ef_reset")
+
     def _body(self, cfg):
         """
         Default experiment sequence implementation.
@@ -302,15 +329,10 @@ class QickProgram(AveragerProgramV2):
             else:
                 length = pulse.sigma * pulse.sigma_inc  # Calculate from sigma
 
-            # Create Gaussian envelope
-            self.add_gauss(
-                ch=pulse.chan,
-                name="ramp",
-                sigma=pulse.sigma,  # Width of Gaussian
-                length=length,
-                even_length=True,
+            # Gaussian envelope (shared by pulses of the same shape)
+            pulse_args["envelope"] = gauss_envelope(
+                self, pulse.chan, pulse.sigma, length, even_length=True
             )
-            pulse_args["envelope"] = "ramp"  # Use Gaussian envelope
 
         elif pulse.type == "flat_top":
             # Flat-top pulse with Gaussian rise/fall
@@ -330,14 +352,10 @@ class QickProgram(AveragerProgramV2):
                 pulse.ramp_sigma_inc = 3
             ramp_length = pulse.ramp_sigma * pulse.ramp_sigma_inc
 
-            self.add_gauss(
-                ch=pulse.chan,
-                name="ramp",
-                sigma=pulse.ramp_sigma,  # Width of rise/fall
-                length=ramp_length,  # Length of rise/fall
-                even_length=True,
+            # Gaussian envelope for the edges
+            pulse_args["envelope"] = gauss_envelope(
+                self, pulse.chan, pulse.ramp_sigma, ramp_length, even_length=True
             )
-            pulse_args["envelope"] = "ramp"  # Use Gaussian envelope for edges
             pulse_args["length"] = length  # Total pulse length (this is of the flat part?)
 
         else:
@@ -454,7 +472,11 @@ class QickProgram(AveragerProgramV2):
 
             # For all but the last iteration, perform another measurement
             if n < i - 1:
-                
+                # f -> e (g is untouched), so the next round's conditional pi returns it
+                if cfg.expt.reset_f:
+                    self.pulse(ch=self.qubit_ch, name="pi_ef_reset", t=0)
+                    self.delay_auto(0.01)
+
                 # Apply readout pulse
                 self.pulse(ch=self.res_ch, name="readout_pulse", t=0)
                 # Trigger readout
@@ -738,15 +760,10 @@ class QickProgram2Q(AveragerProgramV2):
             else:
                 length = pulse.sigma * pulse.sigma_inc  # Calculate from sigma
 
-            # Create Gaussian envelope
-            self.add_gauss(
-                ch=pulse.chan,
-                name="ramp",
-                sigma=pulse.sigma,  # Width of Gaussian
-                length=length,
-                even_length=False,
+            # Gaussian envelope (shared by pulses of the same shape)
+            pulse_args["envelope"] = gauss_envelope(
+                self, pulse.chan, pulse.sigma, length, even_length=False
             )
-            pulse_args["envelope"] = "ramp"  # Use Gaussian envelope
 
         else:
             # Default: Constant amplitude pulse

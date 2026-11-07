@@ -761,8 +761,8 @@ def analyze_single_shot_histograms(data: IQData, plot: bool = True, span: Option
             if plot_f:
                 axs[0, 0].plot(xf, yf, color="k", marker="o")
 
-            axs[0,0].set_xlabel('I (ADC levels)')
-            axs[0, 0].set_ylabel("Q (ADC levels)")
+            axs[0,0].set_xlabel('I (ADC units)')
+            axs[0, 0].set_ylabel("Q (ADC units)")
             axs[0, 0].legend(loc="upper right")
             axs[0, 0].set_title("Unrotated")
             axs[0, 0].axis("equal")
@@ -774,8 +774,8 @@ def analyze_single_shot_histograms(data: IQData, plot: bool = True, span: Option
             bin_cent = (binse[1:] + binse[:-1]) / 2
             axs[1,1].semilogy(bin_cent, ne, color=COLORS['excited'])
             axs[1,1].set_title('Log Histogram')
-            axs[1, 1].set_xlabel("I (ADC levels)")
-            axs[0, 0].set_xlabel("I (ADC levels)")
+            axs[1, 1].set_xlabel("I (ADC units)")
+            axs[0, 0].set_xlabel("I (ADC units)")
 
             plt.subplots_adjust(hspace=0.25, wspace=0.15)
             if qubit is not None: 
@@ -796,15 +796,15 @@ def analyze_single_shot_histograms(data: IQData, plot: bool = True, span: Option
                    verticalalignment='top', horizontalalignment='right', 
                    bbox=dict(facecolor='white', alpha=0.5))
 
-        ax[0].set_xlabel('I (ADC levels)')
+        ax[0].set_xlabel('I (ADC units)')
         lgnd=ax[0].legend(loc='lower right')
-        ax[0].set_title("Angle: {:.2f}$^\circ$".format(theta * 180 / np.pi))
+        ax[0].set_title(r"Angle: {:.2f}$^\circ$".format(theta * 180 / np.pi))
         ax[0].axis("equal")        
 
         # Plot histogram with fits
         ax[1].set_ylabel("Probability")
-        ax[1].set_xlabel("I (ADC levels)")
-        ax[1].set_title(f"Histogram (Fidelity g-e: {100*fids[0]:.3}%)")
+        ax[1].set_xlabel("I (ADC units)")
+        ax[1].set_title(f"Histogram (Fidelity g-e: {100*fids[0]:.1f}%)")
         
         # Plot threshold line
         ax[1].axvline(thresholds[0], color="0.2", linestyle="--")
@@ -1090,7 +1090,7 @@ def plot_reset(experiment_data: List[Any], filename: str) -> None:
             )
 
             v, hist = create_histogram(shot.data["Ier"][j, :], n_bins=50)
-            ax[1, j].semilogy(v, hist, label=shot.cfg.expt.threshold_v, color=b[i])
+            ax[1, j].semilogy(v, hist, label=f"{shot.cfg.expt.threshold_v:0.1f}", color=b[i])
             
     ax[0, 0].legend(ncol=int(np.ceil(len(experiment_data) / 6)), fontsize=8)
 

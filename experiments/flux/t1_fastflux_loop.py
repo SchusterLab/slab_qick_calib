@@ -4,6 +4,7 @@ from datetime import datetime
 from tqdm import tqdm
 
 from ...analysis import fitting as fitter
+from ...helpers import rfboard
 from ..general.qick_experiment import QickExperimentLoop, DataProcessor
 from ..single_qubit.t1 import T1Program
 from ..single_qubit.single_shot import HistogramExperiment
@@ -82,7 +83,7 @@ class T1FastFluxLoop(QickExperimentLoop):
             "rounds": self.rounds,
             "start": 0.05,
             "flux": True,
-            "flux_chan": self.cfg.hw.soc.dacs.flux.ch[qi],
+            "flux_chan": rfboard.fast_flux_ch(self.cfg, qi),
             "flux_gain": 0.0,
             "flux_readout_wait": 0.1,
             "freq_span": freq_span,
@@ -291,7 +292,7 @@ class T1FastFluxLoop(QickExperimentLoop):
             ax.plot(gain_pts, t1_list, ".-")
         ax.set_xlabel("Flux Gain")
         ax.set_ylabel("$T_1$ ($\\mu$s)")
-        ax.set_title("T1 Fast Flux Loop")
+        ax.set_title("$T_1$ vs Fast Flux (Single-Point)")
         self.save_fig(fig, suffix="_t1_vs_gain")
 
         # Population vs gain
@@ -316,7 +317,7 @@ class T1FastFluxLoop(QickExperimentLoop):
                 ax.plot(freq_pts, t1_list, ".-")
             ax.set_xlabel("Frequency (MHz)")
             ax.set_ylabel("$T_1$ ($\\mu$s)")
-            ax.set_title("T1 Fast Flux Loop")
+            ax.set_title("$T_1$ vs Fast Flux (Single-Point)")
             self.save_fig(fig, suffix="_t1_vs_freq")
 
         self.save_config()
@@ -668,7 +669,7 @@ class T1FastFluxLoopRepeated(T1FastFluxLoop):
         mesh = ax.pcolormesh(freq, times, t1_2d, cmap="viridis", shading="auto", vmin=vmin, vmax=vmax)
         ax.set_xlabel("Frequency (MHz)" if "freq_pts" in data and data["freq_pts"] is not None else "Flux Gain")
         ax.set_ylabel("Elapsed Time (hours)")
-        ax.set_title(f"$T_1$ vs Frequency and Time (Loop) — Q{self._qi}")
+        ax.set_title(f"$T_1$ vs Frequency and Time (Single-Point) — Q{self._qi}")
         plt.colorbar(mesh, ax=ax, label="$T_1$ ($\\mu$s)")
         self.save_fig(fig, suffix="_heatmap")
 

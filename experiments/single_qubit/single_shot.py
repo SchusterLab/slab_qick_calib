@@ -414,8 +414,7 @@ class HistogramExperiment(QickExperiment):
         if "setup_reset" in self.cfg.expt and self.cfg.expt.setup_reset:
             final_delay = self.cfg.device.readout.final_delay[self.cfg.expt.qubit[0]]
         elif self.cfg.expt.active_reset:
-            #final_delay = self.cfg.expt.final_delay
-            final_delay=1
+            final_delay = self._get_final_delay()
         else:
             final_delay = self.cfg.device.readout.final_delay[self.cfg.expt.qubit[0]]
 
