@@ -116,6 +116,8 @@ class RamseyStarkExperiment(QickExperiment):
             'active_reset': self.cfg.device.readout.active_reset[qi],
             'experiment_type': 'ramsey',
             "num_pi": 0,  # Number of π pulses (0 for standard Ramsey)
+            "prep_phase": 0,  # Phase (deg) of the first π/2 (read by T2Program)
+            "prep_cycle": False,  # T2Program's shot-by-shot phase cycling; off here (acquire has no A/B split)
             "qubit": [qi],
             "qubit_chan": self.cfg.hw.soc.adcs.readout.ch[qi],
         }

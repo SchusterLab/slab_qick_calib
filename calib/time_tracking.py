@@ -22,6 +22,8 @@ DEFAULT_MIN_T2 = 1.0  # Default minimum T2 time in microseconds
 MAX_ERR = 1  # Maximum acceptable error in fits
 MIN_R2 = 0.35  # Minimum acceptable R² value for fits
 MAX_REL_ERR = 0.5  # A fit steers the next round's span only if its error is below this fraction of the value
+SPAN_MIN_R2 = 0.5  # ... and its R² is above this
+MAX_SPAN_STEP = 2.0  # ... and the span moves by at most this factor per round (either way)
 STOP_FILE = "STOP"  # Create this file in the run folder to end the run after the current round
 TOL = 0.3  # Tolerance for parameter convergence
 # Active-reset check run before each guarded qubit's sweeps (time_tracking(active_reset=...))
@@ -830,7 +832,11 @@ def time_tracking(qubit_list, cfg_dict, total_time=12, display=False, fast=True,
             # the other. The error gate matters for Ramsey: an undersampled
             # fringe can still pass R2 with a long, loose T2 (Q1 on S130 Quad2:
             # 247 +- 142 us at r2 0.57), and feeding it back stretches the
-            # next span until the fringe aliases every round.
+            # next span until the fringe aliases every round. Even gated, a few
+            # passing-but-wrong Ramsey fits in a row ran the span away (S130
+            # Quad2 11-05: Q1 to 9.6 ms, Q3 to 580 us, decay inside the first
+            # points), so a fit also needs R2 > SPAN_MIN_R2 and moves the span
+            # by at most MAX_SPAN_STEP per round.
             if fast:
                 keys = [("t1", "T1"), ("t2", "T2")]
                 if with_echo:
@@ -838,9 +844,13 @@ def time_tracking(qubit_list, cfg_dict, total_time=12, display=False, fast=True,
                 new_spans = []
                 for (key, label), span in zip(keys, span_vals[j]):
                     err = d.get(f"{key}_err", 0.0)
-                    if (np.isfinite(d[key]) and d[key] > 0 and d[f"{key}_r2"] > MIN_R2
+                    if (np.isfinite(d[key]) and d[key] > 0 and d[f"{key}_r2"] > max(MIN_R2, SPAN_MIN_R2)
                             and np.isfinite(err) and err < MAX_REL_ERR * d[key]):
-                        span = d[key]
+                        new = float(np.clip(d[key], span / MAX_SPAN_STEP, span * MAX_SPAN_STEP))
+                        if new != d[key]:
+                            print(f"Q{qi}: {label} {d[key]:.3g} us moves the span by more than "
+                                  f"{MAX_SPAN_STEP:g}x; span {span:.3g} -> {new:.3g} us")
+                        span = new
                     else:
                         print(f"Q{qi}: {label} fit rejected for span feedback "
                               f"({key}={d[key]:.3g} +- {err:.2g} us, r2={d[f'{key}_r2']:.2f}); "

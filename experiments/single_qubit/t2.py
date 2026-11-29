@@ -43,6 +43,37 @@ CPMG_LOOP_CORE_CYCLES = 14
 CPMG_MAX_LAG_FRAC = 0.8
 
 
+def _pi2_pulse(cfg):
+    """
+    The pi/2 pulses: the pi pulse's shape at half its gain. A flat-top pi carries its flat length
+    and Gaussian ramps along (without them make_pulse would build the default flat-top).
+    """
+    pulse = {
+        "sigma": cfg.expt.sigma,
+        "sigma_inc": cfg.expt.sigma_inc,
+        "freq": cfg.expt.freq,
+        "gain": cfg.expt.gain / 2,
+        "type": cfg.expt.type,
+    }
+    if cfg.expt.type == "flat_top":
+        pulse.update(length=cfg.expt.length, ramp_sigma=cfg.expt.ramp_sigma,
+                     ramp_sigma_inc=cfg.expt.ramp_sigma_inc)
+    return pulse
+
+
+def _prep_phase(prog, cfg):
+    """
+    Phase (deg) of the first pi/2. With prep_cycle the program gets an innermost two-point loop
+    "prep_loop" and the phase steps prep_phase -> prep_phase + 180 in it, so each wait point is
+    measured twice, shot after shot, with the prepared state flipped (call after
+    QickProgram._initialize so the loop stays innermost).
+    """
+    if not cfg.expt.prep_cycle:
+        return cfg.expt.prep_phase
+    prog.add_loop("prep_loop", 2)
+    return QickSweep1D("prep_loop", cfg.expt.prep_phase, cfg.expt.prep_phase + 180)
+
+
 class T2Program(QickProgram):
     """
     Quantum program for T2 measurements (Ramsey, Echo, and CPMG protocols).
@@ -86,16 +117,10 @@ class T2Program(QickProgram):
         # Initialize standard readout
         super()._initialize(cfg, readout="standard")
 
-        # Create π/2 pulses for Ramsey/Echo sequence
+        # Create π/2 pulses for Ramsey/Echo sequence (the pi pulse's shape at half gain)
         # First π/2 pulse has phase=0, second has phase based on wait time and Ramsey frequency
-        pulse = {
-            "sigma": cfg.expt.sigma,  # Half sigma for π/2 pulse
-            "sigma_inc": cfg.expt.sigma_inc,
-            "freq": cfg.expt.freq,
-            "gain": cfg.expt.gain / 2,
-            "phase": 0,  # First pulse has zero phase
-            "type": cfg.expt.type,
-        }
+        pulse = _pi2_pulse(cfg)
+        pulse["phase"] = _prep_phase(self, cfg)  # 0 by default; 180 flips the prepared state (phase cycling)
 
         # Create first π/2 pulse (preparation)
         super().make_pulse(pulse, "pi2_prep")
@@ -305,15 +330,9 @@ class T2ProgramASM(QickProgram):
         self.add_loop("wait_loop", cfg.expt.expts)
         super()._initialize(cfg, readout="standard")
 
-        # pi/2 prep pulse (phase=0)
-        pulse = {
-            "sigma": cfg.expt.sigma,
-            "sigma_inc": cfg.expt.sigma_inc,
-            "freq": cfg.expt.freq,
-            "gain": cfg.expt.gain / 2,
-            "phase": 0,
-            "type": cfg.expt.type,
-        }
+        # pi/2 prep pulse (phase prep_phase, 0 by default; with prep_cycle also prep_phase + 180)
+        pulse = _pi2_pulse(cfg)
+        pulse["phase"] = _prep_phase(self, cfg)
         super().make_pulse(pulse, "pi2_prep")
 
         # pi/2 read pulse (phase advances with Ramsey freq)
@@ -473,6 +492,12 @@ class T2Experiment(QickExperiment):
         - 'num_pi': Number of π pulses for Echo/CPMG (default: 1 for 'echo', 0 for 'ramsey')
         - 'fifo_lead': For CPMG with num_pi > 10 (hardware loop), how far ahead of real time the
           tProc may queue pulses, in µs; bounds the wave-FIFO occupancy (default: 1.0)
+        - 'prep_phase': Phase of the first π/2 in degrees; pair runs at 0 and 180 and take
+          (y_180 - y_0)/2 to drop signal that does not come from the prepared coherence (default: 0)
+        - 'prep_cycle': If True, phase-cycle inside one acquisition: every wait point is taken with
+          the first π/2 at prep_phase and, the very next shot, at prep_phase + 180. avgi/avgq then
+          hold the half-difference (A - B)/2 (prepared coherence only), avgi_a/avgq_a and
+          avgi_b/avgq_b the two runs, avgi_common/avgq_common (A + B)/2 (default: False)
 
         Args:
             cfg_dict (dict): Configuration dictionary.
@@ -531,6 +556,9 @@ class T2Experiment(QickExperiment):
             "qubit_chan": self.cfg.hw.soc.adcs.readout.ch[qi],  # Readout channel
             "flux": False,  # Whether to apply flux pulse during wait time
             "fifo_lead": 1.0,  # CPMG hardware loop: how far (us) pulses are queued ahead of real time
+            "prep_phase": 0,  # Phase (deg) of the first pi/2. A run at 180 minus one at 0 keeps only the prepared
+            # coherence: signal the pulses regenerate from relaxed population does not change sign
+            "prep_cycle": False,  # Alternate prep_phase / prep_phase + 180 shot by shot in one acquisition
         }
         if params.get("flux", False):
             flux_params = {
@@ -647,6 +675,18 @@ class T2Experiment(QickExperiment):
             coef = 2 * self.cfg.expt.num_pi
         self.data["xpts"] = coef * self.data["xpts"]
         self.data["fringe_pts_per_period"] = pts_per_fringe
+
+        if self.cfg.expt.prep_cycle:
+            # Innermost prep_loop: [..., 0] is run A (first pi/2 at prep_phase), [..., 1] run B
+            # (prep_phase + 180), one shot apart. Keep both; the fitted quadratures become the
+            # half-difference, which holds only the prepared coherence and decays to 0.
+            for k in ("avgi", "avgq"):
+                a, b = self.data[k][..., 0], self.data[k][..., 1]
+                self.data[k + "_a"], self.data[k + "_b"] = a, b
+                self.data[k + "_common"] = (a + b) / 2
+                self.data[k] = (a - b) / 2
+            z = self.data["avgi"] + 1j * self.data["avgq"]
+            self.data["amps"], self.data["phases"] = np.abs(z), np.angle(z)
 
         return self.data
 

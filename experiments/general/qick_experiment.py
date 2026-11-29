@@ -1184,15 +1184,23 @@ class QickExperimentLoop(QickExperiment):
             for j in range(len(x_sweep)):
                 self.cfg.expt[x_sweep[j]["var"]] = x_sweep[j]["pts"][i]
 
-            # Create and run program for this parameter value
-            prog = prog_name(soccfg=self.soccfg, final_delay=final_delay, cfg=self.cfg)
-
-            iq_list = prog.acquire(
-                self.im[self.cfg.aliases.soc],
-                rounds=self.cfg.expt.rounds,
-                threshold=None,
-                progress=False,
-            )
+            # Create and run program for this parameter value. On the PFB readout of bf1_soc, about one
+            # one-program-per-point scan in ten gets two reads more than the program expects at one point
+            # (qick finish_round: "could not broadcast ... (602,2) into (600,2)"); rerunning that point works.
+            for attempt in range(3):
+                prog = prog_name(soccfg=self.soccfg, final_delay=final_delay, cfg=self.cfg)
+                try:
+                    iq_list = prog.acquire(
+                        self.im[self.cfg.aliases.soc],
+                        rounds=self.cfg.expt.rounds,
+                        threshold=None,
+                        progress=False,
+                    )
+                    break
+                except ValueError as e:
+                    if "could not broadcast" not in str(e) or attempt == 2:
+                        raise
+                    print(f"Point {i}: readout count mismatch ({e}), retrying")
 
             # Store measurement data for this parameter value
             data = self._stow_data(iq_list, data)

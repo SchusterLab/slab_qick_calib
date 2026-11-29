@@ -696,7 +696,13 @@ def activate_qubit_rf(qubit, soc, cfg, cfg_file=None,
                              qubit=qubit, attn=adc_attn)
         parts.append(f"ADC ch {adc_ch} (fc={adc_fc}, bw={adc_bw}, {adc_ftype})")
 
-    if "dac_readout" in channels:
+    # Drive and readout on one generator (shared port): the chain has one filter and one attenuator setting,
+    # and the drive's (normally bypass, 0 dB) is the one that lets both tones through, so only that is written.
+    shared = ("dac_qubit" in channels and hasattr(hw.dacs, "qubit")
+              and hw.dacs.qubit.ch[qubit] == hw.dacs.readout.ch[qubit])
+    if "dac_readout" in channels and shared:
+        parts.append(f"DAC-ro ch {hw.dacs.readout.ch[qubit]} (shared with the drive: drive chain settings)")
+    elif "dac_readout" in channels:
         dac_ro_ch = hw.dacs.readout.ch[qubit]
         dac_ro_fc = hw.dacs.readout.filter_fc[qubit]
         dac_ro_bw = hw.dacs.readout.filter_bw[qubit]

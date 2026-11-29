@@ -86,6 +86,10 @@ expt.save_data(data=data)
 - `hw.soc.dacs.flux.dc_quad_a/b/c[qi]`: qubit freq vs DC bias, f = a·V² + b·V + c, plus `device.qubit.sweet_spot_dc`
   (from `QubitSpecFlux.update()`; `fit_model='transmon'` also writes `dc_transmon_*` with period/offset in V)
 - `hw.soc.dacs.flux.type[qi]`: generator type ('int' = interpolated, 'full' = full-speed)
+- Qubit drive on an int4 generator (bf1_soc gens 5-15, 6.88 GS/s, Nyquist 3.44 GHz): `drive_mixer_kwargs` in
+  `qick_program.py` puts the digital mixer at `hw.soc.dacs.qubit.mixer_freq[qi]` if set, else at `f_ge`; pulses must
+  stay within ±860 MHz of it (qick raises otherwise). Qubits above 3.44 GHz need `dacs.qubit.nyquist: 2` and a filter
+  for the image at 6881 − f. Readouts at 6.6–7.0 GHz must stay on the 9.58 GS/s gens 0-3.
 - `device.qubit.f_ge[qi]`, `device.qubit.sweet_spot_ac[qi]`: qubit params
 
 ### Generator info at runtime
@@ -191,9 +195,27 @@ with a fresh T1, an e–f recalibration and `--after-pid` / `--dry-run` options.
   points (30–40) at large N. The x axis is the wait only; the sequence also contains `N × t_π` of pulses.
   Once that floor sets the step, keep `ramsey_freq ≤ 1/(4 × 2.33 ns × 2N)` (15 kHz at N = 3500): `T2Experiment`
   warns below 4 wait points per fringe period (and for a Ramsey fails the fit status, since the fringe can alias).
-- Set `start` so the gap between pulses is ≥ 2 pulse lengths, and keep `span` fixed (e.g. 3×T2e) rather than
-  chaining it from the previous fit. With π pulses shorter than ~25 ns the first-point period also has to clear
-  the loop limit below.
+- At large N the limit is the time into the sequence, not the pulse count: the first point sits
+  `N × (t_π + start/N)` in, and once that is ≳ 2 T1 the fringe is gone. With 160–200 ns π pulses and a 2 t_π gap,
+  S130 Quad2 lost the signal past N ≈ 500–2000. Same-area Gaussians at gain ≈ 0.85 (σ 24–35 ns × 4) with
+  `start` = 0.25 t_π × N kept a fringe at N = 3500 on every qubit with T1 ≥ 200 µs. Keep `span` fixed (e.g. 3×T2e,
+  at least 0.5 T1) rather than chaining it from the previous fit. With π pulses shorter than ~25 ns the first-point
+  period also has to clear the loop limit below.
+- Past ~2 T1 into the train, π-pulse errors turn relaxed population back into coherence, and the read π/2's phase
+  ramp makes that a fringe that never decays (T2 of several ms). Phase-cycle: run `prep_phase` 0 and 180 back to
+  back and fit (y_0 − y_180)/2, which keeps only the prepared coherence. `prep_cycle: True` does the pair inside one
+  acquisition (innermost two-point `prep_loop`, run B one shot after run A, so minute-scale readout/frequency drift
+  cancels): `avgi`/`avgq` hold (A − B)/2, the runs are in `avgi_a`/`avgi_b` (and `_common` = (A + B)/2). Checked
+  on bf1_soc 2026-11-10 (Q4, N 100): same amplitude and T2 as separate A/B runs, 25 % less residual scatter.
+- Spin locking (`SpinLockExperiment`, `experiments/single_qubit/spin_lock.py`): π/2 – lock along the prepared axis
+  (phase +90°, swept length) – π/2 – readout; Γ1ρ = Γ1/2 + π² S_f(f_R) with f_R the lock Rabi frequency
+  (`lock_rabi_est`, from the π-pulse area: ~8.6 MHz at gain 1 on S130 Quad2). The lock is a periodic const pulse
+  replaced by the second π/2 (one const segment is capped at 2¹⁶ fabric cycles ≈ 107 µs). First run 2026-11-10 on
+  S130 Quad2 Q4, f_R 0.02–8 MHz: works; S reads 2.5–3× below CPMG at every frequency (unexplained). Above ~κ the
+  result is the small difference 1/T1ρ − 1/2T1, so T1 drift during the sweep (20–40 % on Q4) dominates the error.
+- Flat-top π pulses (`pi_ge` type `flat_top` with `length` = flat part, `ramp_sigma`, `ramp_sigma_inc`) work in
+  T2/CPMG (the π/2s get the same shape at half gain). On S130 Quad2 (ramps σ 8 ns × 4, 77–92 ns π) they matched the
+  Gaussians on Q2–Q4 but halved CPMG T2 on Q5 at N 50–2000 (interleaved check), cause unknown.
 - The loop needs ~13 tProc core cycles (60 ns on bf1_soc) per π pulse; with a shorter first-point period
   `t_π + start/N` the core falls behind by the deficit every pulse. Once the lag passes `fifo_lead` the readout goes
   out late, and with active reset (≥ 2 rounds) the first reset readout's trigger is then dropped, which shifts every

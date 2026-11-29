@@ -28,7 +28,8 @@ class PowerCalibrationProgram(AveragerProgramV2):
         gen_ch = cfg.expt.gen_ch
         ro_ch = cfg.expt.ro_ch
 
-        self.declare_gen(ch=gen_ch, nqz=cfg.expt.nqz)
+        mixer = {"mixer_freq": float(cfg.expt.frequency)} if self.soccfg["gens"][gen_ch]["has_mixer"] else {}
+        self.declare_gen(ch=gen_ch, nqz=cfg.expt.nqz, **mixer)
         self.declare_readout(ch=ro_ch, length=cfg.expt.ro_len)
         self.add_readoutconfig(ch=ro_ch, name="myro", freq=cfg.expt.frequency, gen_ch=gen_ch)
         self.add_pulse(

@@ -34,6 +34,23 @@ def gauss_envelope(prog, ch, sigma, length, even_length):
     return name
 
 
+def drive_mixer_kwargs(prog, cfg, ch, q):
+    """
+    Extra declare_gen arguments for the qubit drive generator ch of qubit q.
+
+    Interpolated (int4) and mux generators have a digital mixer, and qick needs its
+    frequency. Their DDS reaches only +-f_dds/2 around it (860 MHz on bf1_soc), and qick
+    raises if a pulse falls outside. The mixer sits at hw.soc.dacs.qubit.mixer_freq[q]
+    when the config has that key, otherwise at the qubit's f_ge, so ge and ef pulses and
+    spectroscopy sweeps around f_ge all stay in range. Full-speed generators need nothing.
+    """
+    if not prog.soccfg["gens"][ch]["has_mixer"]:
+        return {}
+    dq = cfg.hw.soc.dacs.qubit
+    f_mix = dq.mixer_freq[q] if "mixer_freq" in dq else cfg.device.qubit.f_ge[q]
+    return {"mixer_freq": float(f_mix)}
+
+
 class QickProgram(AveragerProgramV2):
     """
     Base class for single-qubit quantum experiments using the QICK framework.
@@ -223,9 +240,16 @@ class QickProgram(AveragerProgramV2):
             )
 
         if "qubit" in cfg.hw.soc.dacs:
+            # Drive and readout on one generator (shared port): one Nyquist setting serves both, and qick
+            # would silently keep whichever declaration came last
+            if self.qubit_ch == self.res_ch and self.qubit_nqz != self.res_nqz:
+                raise ValueError(
+                    f"Q{q}: drive and readout share gen {self.qubit_ch} but dacs.qubit.nyquist "
+                    f"({self.qubit_nqz}) != dacs.readout.nyquist ({self.res_nqz}); set both to the same zone")
             # Set up qubit control channel
             self.declare_gen(
-                ch=self.qubit_ch, nqz=self.qubit_nqz
+                ch=self.qubit_ch, nqz=self.qubit_nqz,
+                **drive_mixer_kwargs(self, cfg, self.qubit_ch, q),
             )  # Declare qubit signal generator
 
             # f clearing for active reset (device.readout.reset_f): the readout can leave the
@@ -420,10 +444,10 @@ class QickProgram(AveragerProgramV2):
         for i, (ch, rocfg) in enumerate(self.ro_chs.items()):
             nsamp = rocfg["length"]  # Number of samples
 
-            # Extract and normalize I quadrature data for this channel
-            i_shots_vec = iq_raw[i][:, :, :, 0] / nsamp - offset
-            # Extract and normalize Q quadrature data for this channel
-            q_shots_vec = iq_raw[i][:, :, :, 1] / nsamp - offset
+            # Extract and normalize I and Q for this channel; the last axis is I/Q, whatever
+            # number of sweep loops sits between reps and reads (T2Experiment prep_cycle adds one)
+            i_shots_vec = iq_raw[i][..., 0] / nsamp - offset
+            q_shots_vec = iq_raw[i][..., 1] / nsamp - offset
 
             i_shots_list.append(i_shots_vec)
             q_shots_list.append(q_shots_vec)
@@ -707,7 +731,12 @@ class QickProgram2Q(AveragerProgramV2):
             )
 
             # Declare qubit control signal generator
-            self.declare_gen(ch=self.qubit_ch[q], nqz=self.qubit_nqz[q])
+            if self.qubit_ch[q] == self.res_ch[q] and self.qubit_nqz[q] != self.res_nqz[q]:
+                raise ValueError(
+                    f"Q{self.qubits[q]}: drive and readout share gen {self.qubit_ch[q]} but their "
+                    "nyquist settings differ; set dacs.qubit.nyquist and dacs.readout.nyquist equal")
+            self.declare_gen(ch=self.qubit_ch[q], nqz=self.qubit_nqz[q],
+                             **drive_mixer_kwargs(self, cfg, self.qubit_ch[q], self.qubits[q]))
 
     def _body(self, cfg):
         """

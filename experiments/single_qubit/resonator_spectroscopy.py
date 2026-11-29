@@ -285,6 +285,7 @@ class ResSpec(QickExperiment):
         super().__init__(cfg_dict=cfg_dict, prefix=prefix, progress=progress, qi=qi, check_params=check_params)
 
         # Default parameters
+        ro_adc = self.cfg.hw.soc.adcs.readout
         params_def = {
             "gain": self.cfg.device.readout.gain[qi],
             "reps": self.reps,
@@ -296,7 +297,8 @@ class ResSpec(QickExperiment):
             "qubit": [qi],
             "qubit_chan": self.cfg.hw.soc.adcs.readout.ch[qi],
             'long_pulse': False,
-            'loop': False,
+            # a PFB ('std') readout can't take a tProc-swept frequency (QickParam in roundfreq): one program per point
+            'loop': bool("type" in ro_adc and ro_adc.type[qi] == "std"),
             'phase_const': False,
             "active_reset": False,
             'kappa': self.cfg.device.readout.kappa[qi],
