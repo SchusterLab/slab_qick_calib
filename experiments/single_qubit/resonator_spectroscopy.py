@@ -128,7 +128,17 @@ class ResSpecProgram(QickProgram):
             
         # Initialize with appropriate readout type
         super()._initialize(cfg, readout=readout)
-        
+
+        # Settling dwell: the (continuous, long_pulse) tone plays for `dwell` us before the ADC window opens, so the
+        # window integrates the resonator's steady state. Without it each shot starts from zero cavity field (QICK
+        # restarts the drive phase with every pulse), and for high-Q lines the window averages a ring-up: an 80 us
+        # window caps the fitted Qi of ~10 kHz lines near 8e5 (bf1_soc, 2026-11-30). The window length is unchanged.
+        # Several ADC windows per shot on the same (continuous) tone: the dwell is paid once per shot, not per
+        # window. They follow each other with 0.5 us gaps; ResSpec averages them (mean_reads).
+        win = self.readout_length + (self.trig_offset - 0.1 if self.adc_type == "dyn" else 0.0)
+        self.window_period = win + 0.5
+        self.trig_offset = self.trig_offset + cfg.expt.dwell
+
         # Add frequency sweep loop
         self.add_loop("freq_loop", cfg.expt.expts)
 
@@ -207,6 +217,8 @@ class ResSpecProgram(QickProgram):
 
         # Perform measurement
         super().measure(cfg)
+        for k in range(1, cfg.expt.n_windows):
+            self.trigger(ros=[self.adc_ch], pins=[0], t=self.trig_offset + k * self.window_period)
 
 
 class ResSpec(QickExperiment):
@@ -230,6 +242,8 @@ class ResSpec(QickExperiment):
     - 'reps': Number of repetitions
     - 'soft_avgs': Number of software averages
     - 'long_pulse': Whether to use a long readout pulse
+    - 'dwell': Continuous tone (us) before the ADC window opens, for high-Q resonators (forces long_pulse)
+    - 'n_windows': ADC windows per shot on the same tone, averaged (forces long_pulse)
     - 'loop': Whether to use loop mode for acquisition
     - 'phase_const': Whether to use constant phase spacing
     - 'active_reset': Whether to use active reset
@@ -303,6 +317,11 @@ class ResSpec(QickExperiment):
             "active_reset": False,
             'kappa': self.cfg.device.readout.kappa[qi],
             "flux": False,
+            # us of continuous tone before the ADC window opens (0 = window from the start of the pulse). For
+            # high-Q lines use >= 5 ring times, 5 Ql/(pi f): 0.5-1 ms for Ql 1-2e6 at 6 GHz. Forces long_pulse.
+            "dwell": 0,
+            # ADC windows (each `length` long) per shot on one continuous tone, averaged; > 1 forces long_pulse
+            "n_windows": 1,
 
         }
         if params.get("flux", False):
@@ -327,8 +346,12 @@ class ResSpec(QickExperiment):
         params = {**params_def, **params}
         
         # Set long_pulse flag based on pulse length
-        if params["length"] > 100:  # Can't be set directly to be greater than 100 on dynamic generator; may need to adapt for other generators. 
+        if params["length"] > 100:  # Can't be set directly to be greater than 100 on dynamic generator; may need to adapt for other generators.
             params['long_pulse'] = True
+        # a dwell needs the tone to keep playing past the window start: the periodic (long_pulse) readout tone
+        if params["dwell"] > 0 or params["n_windows"] > 1:
+            params['long_pulse'] = True
+        self.mean_reads = params["n_windows"] > 1
 
         # Handle special case for span, using 7 linewidths as span (once have good value of kappa)
         if params["span"] == "kappa":

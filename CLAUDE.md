@@ -184,6 +184,43 @@ The π_ge rotation separates f from e even where their blobs overlap. Fits give 
 fraction `branch_fe` (from the e population of the f preparation). `scripts/run_t1f_S130_Quad2.py` runs it per qubit
 with a fresh T1, an e–f recalibration and `--after-pid` / `--dry-run` options.
 
+## Resonator power sweeps (TLS loss)
+
+- `ResonatorPowerSweep` (`experiments/single_qubit/_resonator_power_sweep_dev.py`, not auto-imported yet: import the
+  module by path) ports resonators_complete's VNA `power_sweep_v2`. Phase A is a wide scan (13 linewidths, delay
+  free) that locks |Qc|, φ and the delay. Then come an up-probe and −4 dB steps, locked complex DCM fits
+  (`analysis/resonator_dcm.py`), averaging from the Cramér–Rao bound for 2 → 2.4 → 3 % Qi errors, and the TLS stop
+  rule (`analysis/tls_power_sweep.py`). Params: `center`, `kappa`, `p_in_g1_dbm` (power at the chip for gain 1, from
+  a Stark calibration), `span_kappa` (10 = 10 linewidths).
+- Ring-up cap: QICK restarts the drive phase with every pulse, so every shot rings the cavity up again. A window
+  that opens with the pulse averages the ring-up: 80 µs shots read Qi ≈ 8e5 for 3–4 kHz lines whose true high-power
+  Qi is 3–4e7 (bf1_soc, 2026-11-30). Use ResSpec `dwell` (µs of continuous tone before the first window, forces
+  `long_pulse`) ≥ 5–6 ring times Ql/(πf). Add `n_windows` (back-to-back windows on the same tone, averaged through
+  `QickExperiment.mean_reads`) so the dwell is paid once per shot. The sweep sets both from the last fit.
+- The periodic `long_pulse` tone keeps playing after the program ends; `soc.reset_gens()` stops every generator.
+- 2–4 kHz lines distort (Kerr) above ~1e5 photons: the fitted Qi runs up and the residual near resonance grows. The
+  up-probe drops such points (`up_err_excess`, `up_resid_ratio`). Lines with Qi/|Qc| of 15–25 make the high-power Qi
+  sensitive to the locked |Qc| (1 % in |Qc| ≈ 20 % in Qi).
+- Put the RF-board ADC filter as a 0.5 GHz bandpass on the line (`adc_filter_bw`): the bypass path loses ~20 dB.
+- A PFB readout (bf1_soc ro 2-9, ADC 21, fs 2457.6 MHz) returns S21 complex-conjugated in even Nyquist zones
+  (f mod fs > fs/2, e.g. 6144–7372.8 MHz); the dyn readouts don't. The circle then runs backwards and a DCM fit
+  lands on a broad dip outside the scan. The sweep conjugates such scans back (`_iq_mirrored`, plus a check of both
+  orientations in Phase A) and records `iq_conj` in its lock; the ResSpec files keep the raw IQ.
+- Files: `<expt_path>/power_sweep/<stamp>_<f>MHz/` with data/ (S21 per scan as fitted, npz), fits/ (|S21|, phase and IQ
+  circle per scan), `fit_results_freq_<f>MHz.csv`, summary.json, config.json, measurement_log.txt and the
+  Qi-vs-photon and overlay figures (`analysis/power_sweep_io.py`).
+- Analysis per chip: `analysis/power_sweep_analysis.py` driven by
+  `samples/notebooks_analysis/analyze_resonator_power_sweep.ipynb` (port of resonators_complete's
+  `analyze_resonator_chip.ipynb`). It provides `find_runs`, `load_runs`, `fit_qi` (one or two TLS baths, fit
+  window, exclusions), `plot_res_pars` and `plot_all_runs`. `model="auto"` keeps two baths only when both are
+  resolved: on the S130 observers they always won on χ² with an unconstrained bath below the lowest photon number.
+  A Q_TLS,0 error above 100 % counts as unconstrained (Qi still falling at the lowest power): its curve is drawn,
+  but it stays out of the summaries, participation fits and Notion comparison.
+  `add_geometry` (gap → centre width, Zr, p_SM, photon numbers × 50/Zr, as resonators_complete), `plot_participation`
+  (tan δ_SM), `load_vna_csvs`/`plot_compare` (VNA sweeps) and `load_notion_db`/`plot_notion_compare` (every chip of the
+  Notion database, read via the user's resonators_complete checkout in the `resonator` env, cached in
+  `samples/notebooks_analysis/notion_cache/`, with Q_TLS,0 extrapolated to the qubit gap, 65 µm by default).
+
 ## CPMG and noise spectroscopy
 
 - `T2Experiment(..., params={'experiment_type': 'cpmg', 'num_pi': N, ...})`; N > 10 uses the hardware-loop

@@ -43,17 +43,18 @@ class DataProcessor:
     """
     
     @staticmethod
-    def process_iq_data(iq_list):
+    def process_iq_data(iq_list, mean_reads=False):
         """
         Process I/Q data to extract amplitude, phase, and quadratures.
-        
+
         Args:
             iq_list: Raw I/Q data from program.acquire()
-            
+            mean_reads: Average all reads (ADC triggers) of a shot instead of taking the first
+
         Returns:
             dict: Processed data containing amps, phases, avgi, avgq
         """
-        iq = iq_list[0][0]
+        iq = np.mean(np.asarray(iq_list[0]), axis=0) if mean_reads else iq_list[0][0]
         amps = np.abs(iq.dot([1, 1j]))
         phases = np.angle(iq.dot([1, 1j]))
         avgi = np.squeeze(iq[..., 0])
@@ -387,6 +388,10 @@ class QickExperiment(Experiment):
     specific experiment types (e.g., T1, T2, Rabi oscillations).
     """
 
+    # True averages every ADC trigger of a shot into avgi/avgq (programs with several readout windows per shot,
+    # e.g. ResSpec n_windows > 1); False keeps the first read only
+    mean_reads = False
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         if 'display' in cls.__dict__:
@@ -562,7 +567,7 @@ class QickExperiment(Experiment):
         xpts = self.get_params(prog)
 
         # Process I/Q data
-        processed_data = DataProcessor.process_iq_data(iq_list)
+        processed_data = DataProcessor.process_iq_data(iq_list, mean_reads=self.mean_reads)
 
         # Generate histogram if requested
         hist_data = None
@@ -1091,6 +1096,7 @@ class QickExperiment(Experiment):
         )
         exp.cfg.expt = copy.deepcopy(self.cfg.expt)
         exp.param = self.param
+        exp.mean_reads = self.mean_reads
         exp.cfg.expt.expts = 1
         data = exp.acquire(prog, x_sweep, progress=progress)
         return data
@@ -1241,7 +1247,7 @@ class QickExperimentLoop(QickExperiment):
 
     def _stow_data(self, iq_list, data):
         """Process and store I/Q data from a measurement."""
-        processed_data = DataProcessor.process_iq_data(iq_list)
+        processed_data = DataProcessor.process_iq_data(iq_list, mean_reads=self.mean_reads)
         
         # Append to data arrays
         data["avgi"].append(processed_data['avgi'])
@@ -1944,7 +1950,7 @@ class QickExperiment2DSweep(QickExperiment2DBase):
         xpts = self.get_params(prog)
 
         # Process I/Q data
-        processed_data = DataProcessor.process_iq_data(iq_list)
+        processed_data = DataProcessor.process_iq_data(iq_list, mean_reads=self.mean_reads)
 
         # Generate histogram if requested
         hist_data = None
