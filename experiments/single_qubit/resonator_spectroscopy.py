@@ -557,10 +557,10 @@ class ResSpec(QickExperiment):
             data["coarse_peaks"] = xdata[coarse_peaks]
             data["coarse_props"] = props
 
-            for i in range(len(coarse_peaks)):
-                peak = coarse_peaks[i]
-                ax[0].axvline(data["freq"][peak], linestyle="--", color="0.2", linewidth=0.5)
-                ax[1].axvline(data["freq"][peak], linestyle="--", color="0.2", linewidth=0.5)
+            if debug:  # ax only exists for the debug plots
+                for peak in coarse_peaks:
+                    ax[0].axvline(data["freq"][peak], linestyle="--", color="0.2", linewidth=0.5)
+                    ax[1].axvline(data["freq"][peak], linestyle="--", color="0.2", linewidth=0.5)
 
             return data
 
