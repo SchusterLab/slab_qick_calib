@@ -54,11 +54,254 @@ def gap_to_pin(gap_um, substrate="Silicon"):
     return float(gap_um) if gap_um in (3, 30) else float(gap_um) * PIN_RATIO[substrate]
 
 
-def cpw_impedance(pin_um, gap_um, substrate="Silicon"):
-    """Characteristic impedance (Ohm), infinite substrate, no trench: 30 pi / sqrt(eps_eff) K'(k)/K(k), k = a/b."""
-    eps_eff = (EPS_SUB[substrate] + 1) / 2
+def cpw_impedance(pin_um, gap_um, substrate="Silicon", t_nm=0.0):
+    """Characteristic impedance (Ohm), infinite substrate: 30 pi / sqrt(eps_eff) K'(k)/K(k), k = a/b, with eps_eff of
+    gaps trenched t_nm deep (eps_eff_trenched; dbs.qc_models.cpw_impedance)."""
+    eps_eff = eps_eff_trenched(pin_um, gap_um, t_nm, substrate)
     k = (pin_um / 2) / (pin_um / 2 + gap_um)
     return float(30 * np.pi / np.sqrt(eps_eff) * _Kp(k) / _K(k))
+
+
+# ---------------------------------------------------------------------------------------------- trench depth
+# resonators_complete's two trench estimates from the resonance frequencies (fitting/res_database.predict_trench_depth,
+# autorun/design_check.fit_trench). A trench in the CPW gaps takes substrate out of the field: eps_eff falls (Murray
+# 2020 gap-trenched conformal map, eqs. 2-3, zero metal thickness, semi-infinite substrate:
+# dbs.qc_models.eps_eff_trenched_murray) and each line moves up by sqrt(eps_eff,0 / eps_eff(t)), the narrow gaps most.
+# Not in the model: finite metal thickness (reads as extra trench), a sloped sidewall and kinetic inductance on the
+# narrow pins (both read as less trench).
+def eps_eff_trenched(pin_um, gap_um, t_nm, substrate="Silicon"):
+    """Effective permittivity of a CPW with its gaps trenched t_nm deep ((eps + 1) / 2 without a trench)."""
+    eps = EPS_SUB[substrate]
+    if t_nm <= 0:
+        return (eps + 1) / 2
+    a, b, t = pin_um / 2, pin_um / 2 + gap_um, t_nm * 1e-3   # um
+    k = a / b
+    lt = 1 + np.log(4 * np.pi) + np.log((1 - k) / (1 + k))
+    u1, u2 = a - t / np.pi * (lt - np.log(t / a)), b + t / np.pi * (lt - np.log(t / b))   # mapped metal edges
+    ke = u1 / u2
+    return float((1 + eps * (_K(ke) / _Kp(ke)) * (_Kp(k) / _K(k))) / 2)
+
+
+def trench_shift(gap_um, t_nm, substrate="Silicon"):
+    """f(trenched) / f(untrenched) of the line with this drawn gap (centre width from gap_to_pin)."""
+    pin = gap_to_pin(gap_um, substrate)
+    return float(np.sqrt((EPS_SUB[substrate] + 1) / 2 / eps_eff_trenched(pin, gap_um, t_nm, substrate)))
+
+
+def predict_trench_depth(f_meas, f_design, gap_um, substrate="Silicon"):
+    """The trench depth (nm) that alone moves one line from its design frequency to the measured one: 0 at or below
+    the design frequency, the gap width when even a trench that deep falls short."""
+    from scipy.optimize import brentq
+    if not f_design > 0 or f_meas <= f_design:
+        return 0.0
+    r, g_nm = f_meas / f_design, 1e3 * float(gap_um)
+    res = lambda t: trench_shift(gap_um, t, substrate) - r
+    try:
+        return g_nm if res(g_nm) < 0 else float(brentq(res, 0.0, g_nm, xtol=1e-3))
+    except ValueError:
+        return 0.0
+
+
+def fit_trench(ratio, gaps, substrate="Silicon", t_fixed=None, sigma=0.003, t_max_nm=3000.0, s0_range=(0.8, 1.2),
+               robust=True):
+    """One trench and one common scale for a chip: f_meas / f_design = s0 * trench_shift(gap, t), in log space with a
+    soft-L1 loss of scale sigma, so one misidentified line does not drag t. s0 takes what moves every line alike
+    (kinetic inductance at fixed geometry, a permittivity or length error of the design), t the gap-dependent part.
+    t_fixed holds t and fits only s0 (median). Returns dict(s0, s0_err, t_nm, t_err_nm, resid = log(f_meas / f_pred)
+    per line, rms, at_bound)."""
+    from scipy.optimize import least_squares
+    lr, gaps = np.log(np.asarray(ratio, float)), np.asarray(gaps, float)
+    n = len(lr)
+    t_hi = float(min(t_max_nm, 1000.0 * gaps.min())) if n else t_max_nm
+    shifts = lambda t: np.log([trench_shift(g, t, substrate) for g in gaps])
+    if t_fixed is not None:
+        ls = lr - shifts(float(t_fixed))
+        l0 = float(np.median(ls) if robust else np.mean(ls))
+        r = ls - l0
+        return {"s0": float(np.exp(l0)), "s0_err": float(np.sqrt(np.sum(r ** 2) / max(n - 1, 1) / max(n, 1))),
+                "t_nm": float(t_fixed), "t_err_nm": 0.0, "resid": r, "rms": float(np.sqrt(np.mean(r ** 2))),
+                "at_bound": False}
+    fun = lambda p: np.log(p[0]) + shifts(p[1]) - lr
+    best = None
+    for t0 in (0.0, 0.1 * t_hi, 0.3 * t_hi):   # the trench term is flat near 0
+        sol = least_squares(fun, [float(np.clip(np.exp(np.median(lr)), *s0_range)), t0],
+                            bounds=([s0_range[0], 0.0], [s0_range[1], t_hi]), loss="soft_l1" if robust else "linear",
+                            f_scale=sigma, x_scale=[0.01, max(t_hi / 10, 1.0)])
+        if best is None or sol.cost < best.cost:
+            best = sol
+    r = -fun(best.x)
+    var = max(float(np.sum(r ** 2)) / max(n - 2, 1), sigma ** 2 / 4)
+    try:
+        cov = np.linalg.inv(best.jac.T @ best.jac) * var
+        s0e, te = float(np.sqrt(max(cov[0, 0], 0))), float(np.sqrt(max(cov[1, 1], 0)))
+    except np.linalg.LinAlgError:
+        s0e, te = np.nan, np.nan
+    return {"s0": float(best.x[0]), "s0_err": s0e, "t_nm": float(best.x[1]), "t_err_nm": te, "resid": r,
+            "rms": float(np.sqrt(np.mean(r ** 2))), "at_bound": bool(best.x[1] >= 0.999 * t_hi)}
+
+
+def p_sm_trenched(pin_um, gap_um, t_nm, substrate="Silicon", rc_repo=None):
+    """Substrate-metal participation with the gaps trenched t_nm deep: resonators_complete's psm2_trenched (Murray
+    2020 integrals, the same 3 nm interface at eps 10 as p_sm), imported from its checkout (rc_repo, default RC_REPO;
+    NaN without it). t_nm <= 0 gives p_sm."""
+    if t_nm <= 0:
+        return p_sm(pin_um, gap_um, substrate)
+    import sys
+    parent = os.path.dirname(rc_repo or RC_REPO)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    try:
+        from resonators_complete.fitting.res_database import psm2_trenched
+    except ImportError:
+        return np.nan
+    return float(psm2_trenched(pin_um, gap_um, EPS_SUB[substrate], t_nm))
+
+
+def _through_zero(ps, loss, losse):
+    """Weighted line through zero, loss = tan_delta * ps: (tan_delta, error scaled by the reduced chi^2, chi^2)."""
+    w = 1 / losse ** 2
+    s0 = float(np.sum(w * ps * loss) / np.sum(w * ps ** 2))
+    chi = float(np.sum(w * (loss - s0 * ps) ** 2) / max(1, len(ps) - 1))
+    return s0, float(1 / np.sqrt(np.sum(w * ps ** 2))) * max(1.0, math.sqrt(chi)), chi
+
+
+def trench_analysis(params, f_design_mhz, substrate="Silicon", t_recorded_nm=None, min_plateau=0.83):
+    """resonators_complete's trench estimates for one chip (params from fit_qi after add_geometry, f_design_mhz the
+    design frequency of each line in params' order). Per line: the single-line depth (predict_trench_depth; their
+    median is the chip estimate of fitting/res_database.chip_trench_Zr and the analysis notebook), the chip fit's
+    prediction and residual, Zr at the fitted depth and p_SM at the median depth. Per chip (fits): t_median_nm,
+    fit_trench with the trench free ('fit'), without a trench ('untrenched') and at t_recorded_nm ('recorded', if
+    given), and tan_delta_sm = {'untrenched', 'median'}: (tan delta_SM, error) through zero as plot_participation
+    (lines on the TLS plateau, Q_TLS,0 constrained), with p_SM untrenched and at the median depth."""
+    f = np.asarray(params["freqs"], float) / 1e6
+    fd = np.asarray(f_design_mhz, float)
+    g = np.asarray(params["pitch"], float)
+    pins = [gap_to_pin(x, substrate) for x in g]
+    t1 = np.array([predict_trench_depth(a, b, c, substrate) for a, b, c in zip(f, fd, g)])
+    fit = fit_trench(f / fd, g, substrate)
+    fits = {"t_median_nm": float(np.median(t1)), "fit": fit, "untrenched": fit_trench(f / fd, g, substrate, t_fixed=0.0)}
+    if t_recorded_nm is not None:
+        fits["recorded"] = fit_trench(f / fd, g, substrate, t_fixed=t_recorded_nm)
+    ps_med = np.array([p_sm_trenched(p, x, fits["t_median_nm"], substrate) for p, x in zip(pins, g)])
+    q, qe = np.asarray(params["qtls0"], float), np.asarray(params["qtls0_err"], float)
+    on = ((np.asarray(params.get("plateau", np.ones(len(q))), float) >= min_plateau) & np.isfinite(q)
+          & _constrained(params))
+    fits["tan_delta_sm"] = {}
+    for key, ps in (("untrenched", np.asarray(params["p_sm"], float)), ("median", ps_med)):
+        ok = on & np.isfinite(ps)
+        fits["tan_delta_sm"][key] = (_through_zero(ps[ok], 1 / q[ok], qe[ok] / q[ok] ** 2)[:2] if ok.sum() >= 2
+                                     else (np.nan, np.nan))
+    model = np.array([fit["s0"] * trench_shift(x, fit["t_nm"], substrate) for x in g])
+    tab = pd.DataFrame({"Frequency (MHz)": f, "Gap (um)": g, "Design frequency (MHz)": fd,
+                        "Offset from design (%)": 100 * (f / fd - 1), "Single-line trench (nm)": t1,
+                        "Fit offset (%)": 100 * (model - 1), "Fit residual (%)": 100 * np.asarray(fit["resid"]),
+                        "Zr at the fitted trench (Ohm)": [cpw_impedance(p, x, substrate, fit["t_nm"])
+                                                          for p, x in zip(pins, g)],
+                        "p_SM untrenched": np.asarray(params["p_sm"], float), "p_SM at the median depth": ps_med})
+    return tab, fits
+
+
+def trench_gap_ratios(offsets, substrate="Silicon"):
+    """Per Notion chip (offsets from notion_trench_reference) and gap, the single-line depth over the recorded depth,
+    with their median over the chips in the last row: which lines gauge a trench."""
+    rows = []
+    for name, (gaps, off, t_rec) in offsets.items():
+        rows.append({"Chip": name, "Recorded trench (nm)": t_rec,
+                     **{f"{x:g} um": predict_trench_depth(1 + o / 100, 1.0, x, substrate) / t_rec
+                        for x, o in zip(gaps, off)}})
+    tab = pd.DataFrame(rows).sort_values(["Recorded trench (nm)", "Chip"]).reset_index(drop=True)
+    cols = sorted([c for c in tab if c.endswith(" um")], key=lambda c: float(c.split()[0]))
+    tab = tab[["Chip", "Recorded trench (nm)"] + cols]
+    med = {"Chip": "Median", "Recorded trench (nm)": np.nan, **tab[cols].median().to_dict()}
+    return pd.concat([tab, pd.DataFrame([med])], ignore_index=True)
+
+
+def notion_trench_reference(res_db, chips_db, design_mhz, pattern="TX_center_adj_new_freq", substrate="Silicon",
+                            min_lines=5):
+    """The trench estimates on the Notion chips of one design that have a recorded depth (Trench (nm)), to calibrate
+    them: per chip its lines (Freq (GHz), Gap (um)) against design_mhz = {gap um: design frequency MHz}, taken from
+    the design rather than the database's Target Freq. (3 and 30 um are exchanged there on some chips). Chips with
+    fewer than min_lines lines of the design's gaps are left out. Returns (table, offsets), offsets[chip] = (gaps,
+    offset from design in %, recorded depth in nm)."""
+    chips = chips_db.drop_duplicates("PageID").set_index("PageID")
+    rows, offsets = [], {}
+    for cid, g in res_db[res_db["Pattern"] == pattern].groupby("Resonator Chips"):
+        if cid not in chips.index:
+            continue
+        c = chips.loc[cid]
+        t_rec = float(pd.to_numeric(c.get("Trench (nm)"), errors="coerce"))
+        g = g[g["Gap (um)"].isin(list(design_mhz))].drop_duplicates("Gap (um)")
+        if len(g) < min_lines or not np.isfinite(t_rec):
+            continue
+        gaps = g["Gap (um)"].to_numpy(float)
+        f = 1e3 * g["Freq (GHz)"].to_numpy(float)
+        fd = np.array([design_mhz[x] for x in gaps], float)
+        fit = fit_trench(f / fd, gaps, substrate)
+        rows.append({"Chip": c["Name"], "Metal": c.get("Metal"), "Thickness (nm)": c.get("Thickness (nm)"),
+                     "Lines": len(g), "Recorded trench (nm)": t_rec, "Chip fit (nm)": fit["t_nm"],
+                     "Chip fit error (nm)": fit["t_err_nm"], "Scale": fit["s0"], "Fit rms (%)": 100 * fit["rms"],
+                     "Median single-line (nm)": float(np.median([predict_trench_depth(a, b, x, substrate)
+                                                                 for a, b, x in zip(f, fd, gaps)])),
+                     "Narrowest gap offset (%)": float(100 * (f / fd - 1)[np.argmin(gaps)])})
+        offsets[c["Name"]] = (gaps, 100 * (f / fd - 1), t_rec)
+    tab = pd.DataFrame(rows)
+    return (tab.sort_values(["Recorded trench (nm)", "Chip"]).reset_index(drop=True) if len(tab) else tab), offsets
+
+
+def plot_trench(results, labels, reference=None, ref_max_nm=200.0):
+    """The resonance frequencies against the trench model, per chip (results: trench_analysis outputs): the offset from
+    the design frequency against gap width, with the chip fit (one trench and one scale) as a line through its
+    predictions, over the Notion chips of the design in grey, darker for a deeper recorded trench (reference:
+    notion_trench_reference's offsets; the axis is scaled to the chips' data and the references up to ref_max_nm, so
+    deeper ones run off the top); and the single-line depths with their median (dotted) and the chip fit (dashed)."""
+    from matplotlib import colors as mcolors
+    nm = lambda v: f"{v:.1f}" if abs(v) < 10 else f"{v:.0f}"
+    fig, axs = plt.subplots(1, 2, figsize=(13, 4.4))
+    fig.subplots_adjust(wspace=0.38)
+    allg, ys = [], [0.0]
+    if reference:
+        greys = mcolors.LinearSegmentedColormap.from_list("greys", plt.get_cmap("Greys")(np.linspace(0.3, 0.9, 256)))
+        depths = [v[2] for v in reference.values()]
+        norm = mcolors.LogNorm(vmin=min(depths), vmax=max(depths))
+        for gaps, off, t_rec in reference.values():
+            o = np.argsort(gaps)
+            axs[0].plot(gaps[o], off[o], "-", color=greys(norm(t_rec)), lw=0.9, zorder=1)
+            allg += list(gaps)
+            if t_rec <= ref_max_nm:
+                ys += list(off)
+        cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=greys), ax=axs[0], pad=0.02,
+                          label="Recorded trench, Notion chips (nm)")
+        ticks = [t for t in (30, 50, 100, 200, 500, 1000) if min(depths) <= t <= max(depths)]
+        cb.set_ticks(ticks); cb.set_ticklabels([f"{t:g}" for t in ticks]); cb.ax.minorticks_off()
+    for j, ((tab, fits), lab) in enumerate(zip(results, labels)):
+        g = tab["Gap (um)"].to_numpy(float)
+        o = np.argsort(g)
+        allg += list(g)
+        fit = fits["fit"]
+        ys += list(tab["Offset from design (%)"]) + list(tab["Fit offset (%)"])
+        axs[0].plot(g[o], tab["Offset from design (%)"].to_numpy(float)[o], "o", ms=7, color=f"C{j}", zorder=3,
+                    label=lab)
+        axs[0].plot(g[o], tab["Fit offset (%)"].to_numpy(float)[o], "-", color=f"C{j}", lw=1.3, zorder=2,
+                    label=f"{lab}, chip fit: trench {nm(fit['t_nm'])} ± {nm(fit['t_err_nm'])} nm, "
+                          f"scale {fit['s0']:.4f}")
+        axs[1].plot(g[o], tab["Single-line trench (nm)"].to_numpy(float)[o], "o", ms=7, color=f"C{j}")
+        axs[1].axhline(fits["t_median_nm"], ls=":", color=f"C{j}", lw=1.3,
+                       label=f"{lab}, median of the lines: {nm(fits['t_median_nm'])} nm")
+        axs[1].axhline(fit["t_nm"], ls="--", color=f"C{j}", lw=1.3, label=f"{lab}, chip fit: {nm(fit['t_nm'])} nm")
+    for ax in axs:
+        _gap_axis(ax, allg)
+        ax.set_xlabel("Gap width (µm)")
+    ys = np.asarray(ys, float)[np.isfinite(ys)]
+    span = max(ys.max() - ys.min(), 1.0)
+    axs[0].set_ylim(ys.min() - 0.08 * span, ys.max() + 0.08 * span)
+    axs[0].axhline(0, color="0.5", lw=0.6)
+    axs[0].set_ylabel("Offset from the design frequency (%)")
+    axs[1].set_ylabel("Single-line trench depth (nm)")
+    axs[1].set_ylim(bottom=0)
+    h0, l0 = axs[0].get_legend_handles_labels()
+    h1, l1 = axs[1].get_legend_handles_labels()
+    axs[1].legend(h0 + h1, l0 + l1, loc="upper left", bbox_to_anchor=(1.03, 1), fontsize=8)
+    return fig
 
 
 def p_sm(pin_um, gap_um, substrate="Silicon"):
@@ -160,28 +403,113 @@ def load_runs(runs, temp=0.04, phases=("A", "B", "C")):
     return pd.concat(frames, ignore_index=True).sort_values(["target_freq", "photon_number"]).reset_index(drop=True)
 
 
-def load_vna_csvs(folder, temp=0.04, pattern="fit_results_freq_*.csv"):
-    """resonators_complete VNA power-sweep CSVs (one per resonator, e.g. a 'combo' folder) in load_runs' layout:
-    frequency_MHz, photon_number, q_internal, q_internal_err, q_coupling, phi (the VNA files call the DCM angle
-    'phase'), power_at_device_dBm, resonator_id, temp, run_dir, source = 'VNA', phase = 'C'. The gap in the file names
-    is ignored (pass gaps to add_geometry)."""
+def _vna_run_info(folder, tol_hz=5e6):
+    """Per-resonator settings of a resonators_complete run folder, looked up by frequency (Hz): (Z0, Zr) its photon
+    numbers were computed with (measurement_config.json; helpers.n has n ~ Z0/Zr) and its stop reason (summary.json).
+    A folder without them (e.g. a 'combo' folder of copied CSVs) gives 50 Ohm and no stop reason. Returns (info, the
+    run's analysis temperature in K or None)."""
+    cfg, summ = {}, {}
+    for fn, dst in (("measurement_config.json", cfg), ("summary.json", summ)):
+        p = os.path.join(folder, fn)
+        if os.path.exists(p):
+            with open(p) as fh:
+                dst.update(json.load(fh))
+    f_cfg = np.atleast_1d(np.asarray(cfg.get("freqs", []), float))
+    zr = np.broadcast_to(np.asarray(cfg.get("Zr", 50.0), float), f_cfg.shape)
+    f_sum = np.atleast_1d(np.asarray(summ.get("frequency_GHz", []), float)) * 1e9
+    stops = list(summ.get("stop_reason") or [])
+
+    def info(f_hz):
+        z0, z, stop = float(cfg.get("Z0", 50.0)), 50.0, None
+        if f_cfg.size:
+            i = int(np.argmin(np.abs(f_cfg - f_hz)))
+            if abs(f_cfg[i] - f_hz) > tol_hz:
+                raise ValueError(f"{folder}: no resonator near {f_hz / 1e6:.3f} MHz in measurement_config.json")
+            z = float(zr[i])
+        if f_sum.size and len(stops) == f_sum.size:
+            i = int(np.argmin(np.abs(f_sum - f_hz)))
+            stop = stops[i] if abs(f_sum[i] - f_hz) < tol_hz else None
+        return z0, z, stop
+    return info, cfg.get("analysis_temperature_k")
+
+
+def load_vna_csvs(folder, temp=None, pattern="fit_results_freq_*.csv"):
+    """resonators_complete VNA power-sweep CSVs (one per resonator: a run folder, or e.g. a 'combo' folder) in
+    load_runs' layout: frequency_MHz, photon_number, q_internal, q_internal_err, q_coupling, phi (the VNA files call the
+    DCM angle 'phase'), power_at_device_dBm, resonator_id, temp, run_dir, stop_reason (from a run folder's
+    summary.json), source = 'VNA', phase = 'C'. The gap in the file names is ignored (pass gaps to add_geometry).
+    temp (K, for the TLS model): None takes the run's analysis_temperature_k (measurement_config.json), else 0.04.
+
+    Photon numbers are put in the QICK sweep's 50 Ohm convention: a run that set Zr per resonator (its
+    measurement_config.json) computed n with Z0/Zr, so n is multiplied by Zr/Z0 here; the run's own values are kept as
+    photon_number_vna. add_geometry then rescales both kinds of data to each line's Zr alike."""
     frames = []
+    info, t_run = _vna_run_info(folder)
+    if temp is None:
+        temp = float(t_run) if t_run else 0.04
     for i, f in enumerate(sorted(glob.glob(os.path.join(folder, pattern)))):
         d = pd.read_csv(f)
         d = d.rename(columns={"phase": "phi"})
         d["phase"] = "C"
         d["frequency_MHz"] = d["frequency_Hz"] / 1e6
+        z0, zr, stop = info(float(d["frequency_Hz"].median()))
+        d["photon_number_vna"] = d["photon_number"]
+        d["photon_number"] = d["photon_number"] * zr / z0
         nums = re.findall(r"(\d+\.?\d*)MHz", os.path.basename(f))
         d["target_freq"] = float(nums[-1]) / 1e3 if len(nums) > 1 else d["frequency_MHz"].median() / 1e3
         d["resonator_id"] = i
         d["temp"] = temp
         d["run_dir"] = f
         d["run_stamp"] = str(d["timestamp"].iloc[0]) if "timestamp" in d else ""
+        d["stop_reason"] = stop
         d["source"] = "VNA"
         frames.append(d)
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True).sort_values(["frequency_MHz", "photon_number"]).reset_index(drop=True)
+
+
+def vna_run_analysis(folder):
+    """The run's own TLS fits (resonators_complete autorun, <run>/analysis/analysis.json), one row per resonator and
+    temperature: Frequency (MHz), Temperature (K), Gap in the chip file (um), Model, Q_TLS,0, Q_TLS,0 error (%), Q_other,
+    Plateau, Dropped ({reason: power_dBm of the points its fit left out}). Empty if the run has no analysis."""
+    path = os.path.join(folder, "analysis", "analysis.json")
+    if not os.path.exists(path):
+        return pd.DataFrame()
+    with open(path) as fh:
+        a = json.load(fh)
+    rows = []
+    for r in a.get("resonators", {}).values():
+        for t, pt in (r.get("per_temp") or {}).items():
+            pp = pt.get("params") or {}
+            q, qe = pp.get("qtls0"), pp.get("qtls0_err")
+            drop = (pt.get("window") or {}).get("drop") or {}
+            rows.append({"Frequency (MHz)": (pt.get("freq_hz") or r["freq_hz"]) / 1e6, "Temperature (K)": float(t),
+                         "Gap in the chip file (um)": r.get("gap_um"), "Model": pt.get("model"), "Q_TLS,0": q,
+                         "Q_TLS,0 error (%)": 100 * qe / q if q and qe is not None else np.nan,
+                         "Q_other": pp.get("qother"), "Plateau": pt.get("plateau"),
+                         "Dropped": {why: [x["power_dBm"] for x in pts] for why, pts in drop.items()}})
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values("Frequency (MHz)").reset_index(drop=True)
+
+
+def vna_dropped(folder, df):
+    """fit_qi's exclude for a run's data (df from load_vna_csvs of the same folder): per resonator of df, in its order,
+    the power_idx of the points the run's own analysis left out of its fit (vna_run_analysis 'Dropped', at the
+    temperature nearest df's), or None."""
+    ra = vna_run_analysis(folder)
+    out = []
+    for rid in dict.fromkeys(df["resonator_id"]):
+        g = df[df["resonator_id"] == rid]
+        idx = []
+        near = ra[(ra["Frequency (MHz)"] - g["frequency_MHz"].median()).abs() < 1.0] if len(ra) else ra
+        if len(near):
+            row = near.iloc[int(np.argmin(np.abs(near["Temperature (K)"].to_numpy() - g["temp"].iloc[0])))]
+            for pw in (x for v in row["Dropped"].values() for x in v):
+                idx += g.loc[np.isclose(g["power_dBm"], pw), "power_idx"].astype(int).tolist()
+        out.append(sorted(set(idx)) or None)
+    return out
 
 
 def align_curves(df_ref, df, n_range=(0.3, 1e5)):
@@ -718,13 +1046,19 @@ def _sci(v, e):
     return rf"$({v / 10 ** ex:.2f} \pm {e / 10 ** ex:.2f})\times10^{{{ex}}}$"
 
 
-def _gap_axis(ax, gaps):
-    """Log gap axis labelled at the gaps themselves."""
+def _gap_axis(ax, gaps, min_sep_dex=0.1):
+    """Log gap axis labelled at the gaps themselves. A label within min_sep_dex decades of the last label on the first
+    row goes on a second row (25 and 30 um would run together)."""
     from matplotlib.ticker import NullFormatter, FixedLocator, FixedFormatter
     g = sorted({float(x) for x in gaps if np.isfinite(x)})
+    labels, last = [], None
+    for x in g:
+        low = last is not None and np.log10(x / last) < min_sep_dex
+        labels.append(("\n" if low else "") + f"{x:g}")
+        last = last if low else x
     ax.set_xscale("log")
     ax.xaxis.set_major_locator(FixedLocator(g))
-    ax.xaxis.set_major_formatter(FixedFormatter([f"{x:g}" for x in g]))
+    ax.xaxis.set_major_formatter(FixedFormatter(labels))
     ax.xaxis.set_minor_formatter(NullFormatter())
     if g:
         ax.set_xlim(g[0] / 1.3, g[-1] * 1.3)
@@ -759,10 +1093,7 @@ def plot_participation(params_list, labels, save_dir=None, name=None, min_platea
             axs[2].errorbar(gap[sel], td[sel], yerr=tde[sel], **kw)
         if on.sum() >= 2:
             w = 1 / losse[on] ** 2
-            s0 = float(np.sum(w * ps[on] * loss[on]) / np.sum(w * ps[on] ** 2))  # through zero
-            s0e = float(1 / np.sqrt(np.sum(w * ps[on] ** 2)))
-            chi = float(np.sum(w * (loss[on] - s0 * ps[on]) ** 2) / max(1, on.sum() - 1))
-            s0e *= max(1.0, math.sqrt(chi))
+            s0, s0e, chi = _through_zero(ps[on], loss[on], losse[on])
             fit = {"tan_delta": s0, "tan_delta_err": s0e, "n_lines": int(on.sum()), "redchi_through_zero": chi}
             xx = np.linspace(0, ps[np.isfinite(ps)].max() * 1.1, 50)
             axs[1].plot(xx, s0 * xx, "--", color=f"C{j}", lw=1.2,
