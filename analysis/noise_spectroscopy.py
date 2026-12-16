@@ -45,6 +45,7 @@ linear ramp between +1 and -1 (`pulse_model="linear"`), or as an instantaneous f
 `T2Experiment` reports the x axis after adding the pulse time.
 """
 
+import functools
 import glob
 import json
 import os
@@ -90,6 +91,26 @@ def find_cpmg_files(expt_path, qi, n_last=None, since=None, prefix="cpmg"):
     return files
 
 
+def pi_pulse_length(pg, q):
+    """
+    Length (us) of qubit q's pi pulse from the device config's ``pi_ge`` entry, as
+    `QickProgram` plays it: a Gaussian lasts ``length`` (or ``sigma * sigma_inc``); a flat top
+    lasts its flat part ``length`` (or ``sigma``) plus the ramps ``ramp_sigma * ramp_sigma_inc``
+    (defaults 0.02 us and 3); a constant pulse lasts ``length`` (or ``sigma``).
+    """
+    def get(key, default=None):
+        v = pg.get(key, default)
+        return v[q] if isinstance(v, (list, tuple)) else v
+
+    kind = get("type", "gauss")
+    if kind == "flat_top":
+        flat = get("length") if get("length") is not None else get("sigma")
+        return float(flat + get("ramp_sigma", 0.02) * get("ramp_sigma_inc", 3))
+    if kind == "gauss":
+        return float(get("length") if get("length") is not None else get("sigma") * get("sigma_inc"))
+    return float(get("length") if get("length") is not None else get("sigma"))
+
+
 def load_cpmg_run(path, qi=None):
     """
     Read one CPMG (or echo) data file written by T2Experiment.
@@ -115,7 +136,7 @@ def load_cpmg_run(path, qi=None):
     expt = cfg["expt"]
     q = expt["qubit"][0] if qi is None else qi
     pg = cfg["device"]["qubit"]["pulses"]["pi_ge"]
-    t_pi = float(pg["sigma"][q] * pg["sigma_inc"][q])
+    t_pi = pi_pulse_length(pg, q)
     N = int(expt.get("num_pi", 0))
 
     i_best = data.get("i_best", b"avgi")
@@ -309,6 +330,299 @@ def delta_approx_spectrum(runs, T1=None, alpha=None, t_range=(0.5, 2.0)):
         S_f=gamma * scale, S_f_err=dgamma * scale,
         gamma_phi=gamma, T1=T1, c_alpha=c,
     )
+
+
+def harmonic_factor_pulses(alpha, x, kmax=2000):
+    """
+    c(alpha) with finite pulses: the weight of all odd harmonics relative to the first, for
+    S_f ~ f^-alpha, when each pi pulse is a linear ramp filling a fraction x = N t_pi / (2 T)
+    of the pulse spacing (the comb limit, N >~ 10). The ramps multiply harmonic n by
+    sinc^2(n x) (and the first-harmonic weight is 8 T sinc^2(x), as `main_peak_weight` finds),
+    so c falls from pi^2/8 = 1.23 (x = 0, `harmonic_factor`) towards 1 as the pulses fill the gaps.
+    """
+    alpha = max(float(alpha), 0.0)
+    x = np.atleast_1d(np.asarray(x, float))
+    n = 2.0 * np.arange(kmax)[:, None] + 1.0
+    return np.sum(n ** (-(2.0 + alpha)) * np.sinc(n * x[None, :]) ** 2, axis=0) / np.sinc(x) ** 2
+
+
+def main_peak_weight(N, T, t_pi=0.0, pulse_model="linear", n_per_width=12):
+    """
+    Filter weight of the main peak, W = 2 pi^2 int_0^{2 f0} |y~(2 pi f)|^2 df, in us, f0 = N/(2T).
+
+    The window runs from 0 to 2 f0, halfway to the third harmonic: the first harmonic with its
+    side lobes. For short pulses W -> 8 T, and S_f(f0) = chi / W * 1e6 (Hz^2/Hz) in general.
+    T is the total time (wait + N t_pi); `filter_function` builds the finite pulses in.
+    """
+    return _main_peak_weight(int(N), round(float(T), 9), round(float(t_pi), 9), pulse_model, int(n_per_width))
+
+
+@functools.lru_cache(maxsize=65536)
+def _main_peak_weight(N, T, t_pi, pulse_model, n_per_width):
+    f0 = N / (2 * T)
+    n = max(64, int(np.ceil(2 * f0 * T * n_per_width)))  # n_per_width samples per 1/T
+    df = 2 * f0 / n
+    f = (np.arange(n) + 0.5) * df  # midpoints, f = 0 excluded
+    return float(2 * np.pi**2 * np.sum(filter_function(f, N, T, t_pi, pulse_model)) * df)
+
+
+def fit_visibility(N, amp, amp_err=None, gamma_bounds=(0.0, np.inf)):
+    """
+    V(N) = A0 exp(-Gamma_p N): the amplitude with no dephasing, fitted to the trace fit
+    amplitudes of one dataset. Gamma_p is the coherence lost per pi pulse (relaxation during
+    the pulse, about t_pi/(2 T1), plus pulse errors).
+
+    Returns dict: A0, A0_err, gamma_p, gamma_p_err, n (amplitudes used), V (callable N -> V).
+    """
+    N, amp = np.asarray(N, float), np.abs(np.asarray(amp, float))
+    ok = np.isfinite(amp) & (amp > 0)
+    sigma = None
+    if amp_err is not None:
+        e = np.asarray(amp_err, float)[ok]
+        sigma = e if np.all(np.isfinite(e) & (e > 0)) else None
+    if ok.sum() < 2 or np.ptp(N[ok]) == 0:
+        A0 = float(np.median(amp[ok])) if ok.any() else np.nan
+        out = dict(A0=A0, A0_err=np.nan, gamma_p=0.0, gamma_p_err=np.nan, n=int(ok.sum()))
+    else:
+        g0 = min(max(1e-4, gamma_bounds[0]), gamma_bounds[1])
+        popt, pcov = curve_fit(lambda n, A0, g: A0 * np.exp(-g * n), N[ok], amp[ok], p0=[amp[ok].max(), g0],
+                               sigma=sigma, absolute_sigma=sigma is not None,
+                               bounds=([0.0, gamma_bounds[0]], [np.inf, gamma_bounds[1]]), maxfev=20000)
+        err = np.sqrt(np.diag(pcov))
+        out = dict(A0=float(popt[0]), A0_err=float(err[0]), gamma_p=float(popt[1]), gamma_p_err=float(err[1]), n=int(ok.sum()))
+    out["V"] = lambda n, A0=out["A0"], g=out["gamma_p"]: A0 * np.exp(-g * np.asarray(n, float))
+    return out
+
+
+def trace_envelope(run, min_sin=0.5):
+    """
+    Envelope a_i of one trace and the points kept.
+
+    Without a fringe (``ramsey_freq`` 0) a_i = y_i. With one, the decaying sine in
+    ``best_fit`` (yscale, freq, phase_deg, decay, y0[, slope]; against the wait, as
+    `analysis.fitting.decaysin`) is divided out: a_i = (y_i - y0) / sin(2 pi f t_i + phi),
+    signed so that a_i > 0, and points with |sin| < min_sin are dropped.
+
+    Returns (a, keep): arrays over the trace's points.
+    """
+    t, y = np.asarray(run["x_wait"], float), np.asarray(run["y"], float)
+    f_r = run.get("ramsey_freq", 0.0)
+    bf = run.get("best_fit")
+    if bf is None or not (np.isfinite(f_r) and f_r != 0):
+        return y.copy(), np.ones(y.shape, bool)
+    yscale, freq, phase_deg, _decay, y0 = bf[:5]
+    osc = np.sin(2 * np.pi * freq * t + phase_deg * np.pi / 180) + (bf[5] if len(bf) > 5 else 0.0)
+    keep = np.abs(osc) >= min_sin
+    a = np.where(keep, (y - y0) / np.where(keep, osc, 1.0), np.nan) * np.sign(yscale)
+    return a, keep
+
+
+def _residual_sigma(run):
+    """sigma_y of one trace: ``run["sigma_y"]`` if given, else the rms residual of ``best_fit`` (decaysin)."""
+    if run.get("sigma_y") is not None:
+        return float(run["sigma_y"])
+    bf = run.get("best_fit")
+    if bf is None:
+        return np.nan
+    res = np.asarray(run["y"], float) - _decaysin(np.asarray(run["x_wait"], float), *bf[:6])
+    return float(np.sqrt(np.sum(res**2) / max(res.size - len(bf), 1)))
+
+
+def trace_rejected(run, min_N=10, min_r2=0.5, max_T2_window=5.0):
+    """Why a trace is left out of the spectrum (N below min_N, r2 below min_r2, or T2 beyond
+    max_T2_window x the swept window), or None when it is kept."""
+    if run["N"] < min_N:
+        return f"N < {min_N} (broad filter)"
+    r2 = run.get("r2", np.nan)
+    if not r2 >= min_r2:
+        return f"r2 = {r2:.2f} < {min_r2}"
+    window = float(np.max(run["x_wait"]))
+    if not run.get("T2", np.nan) <= max_T2_window * window:
+        return f"T2 = {run.get('T2', np.nan):.0f} us > {max_T2_window:g} x the swept window ({window:.0f} us)"
+    return None
+
+
+def bin_spectrum(f, S, bins_per_decade=5, min_per_bin=3, edges=None):
+    """
+    Log-spaced bins: in each, the mean of all points (S <= 0 included) and its standard error.
+
+    Returns dict of arrays over bins with at least min_per_bin points: f_MHz (geometric mean of
+    the points' f), S_f, S_f_err, n, lo, hi; plus ``edges`` (all bin edges, MHz).
+    """
+    f, S = np.asarray(f, float), np.asarray(S, float)
+    if edges is None:
+        k = np.arange(np.floor(np.log10(f.min()) * bins_per_decade), np.ceil(np.log10(f.max()) * bins_per_decade) + 1)
+        edges = 10.0 ** (k / bins_per_decade)
+    out = {k: [] for k in ("f_MHz", "S_f", "S_f_err", "n", "lo", "hi")}
+    idx = np.digitize(f, edges) - 1
+    for i in range(len(edges) - 1):
+        m = idx == i
+        if m.sum() < min_per_bin:
+            continue
+        s = S[m]
+        out["f_MHz"].append(float(np.exp(np.mean(np.log(f[m])))))
+        out["S_f"].append(float(np.mean(s)))
+        out["S_f_err"].append(float(np.std(s, ddof=1) / np.sqrt(s.size)))
+        out["n"].append(int(m.sum()))
+        out["lo"].append(float(edges[i]))
+        out["hi"].append(float(edges[i + 1]))
+    res = {k: np.asarray(v) for k, v in out.items()}
+    res["edges"] = np.asarray(edges)
+    return res
+
+
+def overlap_check(points, edges, min_per_bin=3):
+    """
+    The method's built-in test: traces of different N must agree where their bands overlap.
+
+    Bins each N's points on the same edges and compares every pair of N in their shared bins.
+    Returns a list of dicts: N_a, N_b, n_bins, ratio (median of S_b / S_a), chi2 (sum of
+    z^2 over the shared bins, z = (S_a - S_b) / sqrt(err_a^2 + err_b^2)).
+    """
+    per_N = {}
+    for n in np.unique(points["N"]):
+        m = points["N"] == n
+        b = bin_spectrum(points["f_MHz"][m], points["S_f"][m], min_per_bin=min_per_bin, edges=edges)
+        per_N[int(n)] = {lo: (s, e) for lo, s, e in zip(b["lo"], b["S_f"], b["S_f_err"])}
+    out = []
+    Ns = sorted(per_N)
+    for i, na in enumerate(Ns):
+        for nb in Ns[i + 1:]:
+            shared = sorted(set(per_N[na]) & set(per_N[nb]))
+            if not shared:
+                continue
+            sa = np.array([per_N[na][k][0] for k in shared]); ea = np.array([per_N[na][k][1] for k in shared])
+            sb = np.array([per_N[nb][k][0] for k in shared]); eb = np.array([per_N[nb][k][1] for k in shared])
+            z = (sa - sb) / np.sqrt(ea**2 + eb**2)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = float(np.median(sb / sa))
+            out.append(dict(N_a=na, N_b=nb, n_bins=len(shared), ratio=ratio, chi2=float(np.sum(z**2)), z=z))
+    return out
+
+
+def pointwise_spectrum(runs, T1=None, V=None, V_scale=1.0, T1_scale=1.0, alpha=None, pulse_model="linear",
+                       min_N=10, min_r2=0.5, max_T2_window=5.0, min_sin=0.5, bins_per_decade=5, min_per_bin=3,
+                       small_chi=0.05, small_a=0.1, gamma_bounds=(0.0, np.inf)):
+    """
+    One spectrum point per data point, instead of one per trace from the fitted T2.
+
+    For each trace (N pi pulses, waits t_i, total times T_i = t_i + N t_pi):
+
+        a_i   = envelope (`trace_envelope`: y_i, or the fringe divided out)
+        V     = A0 exp(-Gamma_p N), fitted to the trace fit amplitudes of each dataset (`fit_visibility`)
+        chi_i = -ln(a_i / V) - t_i / (2 T1)          relaxation during the pulses is counted once, in V
+        f_i   = N / (2 T_i)                          filter peak for the centre-to-centre pulse spacing
+        S_i   = chi_i / W_i * 1e6 / c_i              W_i = `main_peak_weight` of the finite-pulse filter (us)
+        dS_i  = sigma_y / (a_i W_i) * 1e6 / c_i      sigma_y from the trace fit residuals
+
+    The points are binned (`bin_spectrum`: mean of all points, S <= 0 included) and a power law is
+    fitted to the bins (`fit_power_law`, S_f ~ f^-alpha). The higher harmonics are then divided
+    out point by point, c_i = `harmonic_factor_pulses`(alpha, N t_pi / (2 T_i)): with the linear
+    pulse model the ramps weaken the harmonics, so c_i runs from 1.23 (white, short pulses) towards
+    1 where the pulses fill the gaps; the ideal c(alpha) would read S up to ~20 % low there.
+    Traces with N < min_N, r2 < min_r2 or T2 > max_T2_window x the swept window are left out, as
+    are points with a_i / V <= 0 or (with a fringe) |sin| < min_sin.
+
+    Args:
+        runs: traces as from `load_cpmg_runs` (N, x_wait, x_total, y, t_pi, T2, r2; best_fit for a
+            fringe and for the residuals, or sigma_y). Optional per trace: ``dataset`` (traces of one
+            dataset share a V fit; default all one), ``T1`` (us), ``amp`` / ``amp_err`` (fit amplitude;
+            default |best_fit[0]|).
+        T1: us: a number, a dict dataset -> T1, or None to use each trace's ``T1`` (e.g. the median
+            of its run's own T1 measurements; not the config value).
+        V: None (fit per dataset), a number, a dict N -> V, or a callable N -> V. V_scale multiplies
+            it (an error dV/V adds dV/V to every chi_i: rerun with 0.95 and 1.05 for the systematic).
+        T1_scale: multiplies T1 (e.g. 0.75 for a T1 under the pi train 25 % below the idle T1).
+        alpha: exponent for c(alpha); None takes it from the power-law fit to the bins.
+        small_chi, small_a: points with chi < small_chi or a/V < small_a are dominated by readout
+            noise; they stay in the bins and are counted.
+
+    Returns dict:
+        points: arrays (dataset, N, t, T, f_MHz, a, V, chi, W, c, S_f, S_f_err, noisy; S_f_first and
+            S_f_err_first before the harmonics are divided out)
+        bins, fit: binned points and power-law fit, harmonics divided out
+        bins_first, fit_first: the same on the first-harmonic scale (before c)
+        alpha, c_alpha (the ideal-pulse c(alpha), for reference), visibility (per dataset:
+        fit_visibility result), rejected (dataset, N, why),
+        counts, W_ratio (per N: median and range of W/(8 t) and W/(8 T)), overlap (`overlap_check`)
+    """
+    datasets = [r.get("dataset", 0) for r in runs]
+
+    def t1_of(r, ds):
+        v = r.get("T1") if T1 is None else (T1[ds] if isinstance(T1, dict) else T1)
+        if v is None:
+            raise ValueError("no T1: pass T1= or give each trace a 'T1'")
+        return float(v) * T1_scale
+
+    rejected, accepted = [], []
+    for r, ds in zip(runs, datasets):
+        why = trace_rejected(r, 0, min_r2, max_T2_window)
+        (rejected if why else accepted).append((r, ds, why))
+    rejected = [(ds, r["N"], why) for r, ds, why in rejected]
+
+    vis = {}
+    for ds in dict.fromkeys(ds for _, ds, _ in accepted):
+        tr = [r for r, d, _ in accepted if d == ds]
+        if V is None:
+            amp = [r.get("amp", abs(r["best_fit"][0]) if r.get("best_fit") is not None else np.nan) for r in tr]
+            err = [r.get("amp_err", np.nan) for r in tr] if all("amp_err" in r for r in tr) else None
+            vis[ds] = fit_visibility([r["N"] for r in tr], amp, err, gamma_bounds)
+        else:
+            vfun = V if callable(V) else (lambda n, V=V: V[int(n)]) if isinstance(V, dict) else (lambda n, V=V: float(V))
+            vis[ds] = dict(V=vfun, given=True)
+
+    cols = {k: [] for k in ("dataset", "N", "t", "T", "f_MHz", "a", "V", "chi", "W", "S_f", "S_f_err", "noisy")}
+    counts = dict(points=0, dropped_sin=0, dropped_nonpositive=0, small_chi=0, small_a=0)
+    for r, ds, _ in accepted:
+        N = int(r["N"])
+        if N < min_N:
+            rejected.append((ds, N, f"N < {min_N} (broad filter)"))
+            continue
+        t = np.asarray(r["x_wait"], float)
+        T = np.asarray(r.get("x_total", t + N * r["t_pi"]), float)
+        a, keep = trace_envelope(r, min_sin)
+        Vn = float(vis[ds]["V"](N)) * V_scale
+        ratio = a / Vn
+        good = keep & np.isfinite(ratio) & (ratio > 0)
+        counts["dropped_sin"] += int((~keep).sum())
+        counts["dropped_nonpositive"] += int((keep & ~(ratio > 0)).sum())
+        chi = -np.log(ratio[good]) - t[good] / (2 * t1_of(r, ds))
+        W = np.array([main_peak_weight(N, Ti, r["t_pi"], pulse_model) for Ti in T[good]])
+        sig = _residual_sigma(r)
+        noisy = (chi < small_chi) | (ratio[good] < small_a)
+        counts["points"] += int(good.sum())
+        counts["small_chi"] += int((chi < small_chi).sum())
+        counts["small_a"] += int((ratio[good] < small_a).sum())
+        for k, v in (("dataset", [ds] * int(good.sum())), ("N", [N] * int(good.sum())), ("t", t[good]), ("T", T[good]),
+                     ("f_MHz", N / (2 * T[good])), ("a", a[good]), ("V", [Vn] * int(good.sum())), ("chi", chi), ("W", W),
+                     ("S_f", chi / W * 1e6), ("S_f_err", sig / (a[good] * W) * 1e6), ("noisy", noisy)):
+            cols[k].extend(list(v))
+    pts = {k: np.asarray(v) for k, v in cols.items()}
+    if pts["f_MHz"].size == 0:
+        raise ValueError("no points left: every trace was rejected")
+
+    bins1 = bin_spectrum(pts["f_MHz"], pts["S_f"], bins_per_decade, min_per_bin)
+    fit1 = fit_power_law(bins1["f_MHz"], bins1["S_f"], bins1["S_f_err"]) if bins1["f_MHz"].size >= 2 else None
+    a_used = alpha if alpha is not None else (fit1["alpha"] if fit1 else 0.0)
+    # harmonics: c(alpha) per point, with the pulses' share of the spacing (x = 0 for ideal pulses)
+    t_pi_pt = (pts["T"] - pts["t"]) / pts["N"]
+    x = pts["N"] * t_pi_pt / (2 * pts["T"]) if pulse_model == "linear" else np.zeros(pts["T"].shape)
+    pts["c"] = harmonic_factor_pulses(a_used, x)
+    pts["S_f_first"], pts["S_f_err_first"] = pts["S_f"], pts["S_f_err"]
+    pts["S_f"], pts["S_f_err"] = pts["S_f"] / pts["c"], pts["S_f_err"] / pts["c"]
+    bins = bin_spectrum(pts["f_MHz"], pts["S_f"], min_per_bin=min_per_bin, edges=bins1["edges"])
+    fit = fit_power_law(bins["f_MHz"], bins["S_f"], bins["S_f_err"]) if bins["f_MHz"].size >= 2 else None
+    c = harmonic_factor(a_used)
+
+    W_ratio = {}
+    for n in np.unique(pts["N"]):
+        m = pts["N"] == n
+        w8t, w8T = pts["W"][m] / (8 * pts["t"][m]), pts["W"][m] / (8 * pts["T"][m])
+        W_ratio[int(n)] = dict(W_8t=(float(np.median(w8t)), float(w8t.min()), float(w8t.max())),
+                               W_8T=(float(np.median(w8T)), float(w8T.min()), float(w8T.max())))
+    return dict(points=pts, bins=bins, fit=fit, bins_first=bins1, fit_first=fit1, alpha=a_used, c_alpha=c,
+                visibility=vis, rejected=rejected, counts=counts, W_ratio=W_ratio,
+                overlap=overlap_check(pts, bins1["edges"], min_per_bin), T1_scale=T1_scale, V_scale=V_scale)
 
 
 def _stretched_decaysin(x, yscale, freq, phase_deg, T2, y0, p):
